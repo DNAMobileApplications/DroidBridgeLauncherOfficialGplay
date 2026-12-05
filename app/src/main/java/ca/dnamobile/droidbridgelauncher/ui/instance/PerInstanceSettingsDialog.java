@@ -44,6 +44,7 @@ import com.google.android.material.textfield.MaterialAutoCompleteTextView;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -59,6 +60,7 @@ import ca.dnamobile.droidbridgelauncher.ui.LauncherDialogStyle;
 import ca.dnamobile.droidbridgelauncher.launcher.DistantHorizonsGcMitigation;
 import ca.dnamobile.droidbridgelauncher.launcher.InstanceLaunchSettings;
 import ca.dnamobile.droidbridgelauncher.launcher.GraphicsBackendHelper;
+import ca.dnamobile.droidbridgelauncher.modcompat.ModpackPerformanceMode;
 import ca.dnamobile.droidbridgelauncher.instance.LauncherInstance;
 import ca.dnamobile.droidbridgelauncher.instance.LauncherInstanceManager;
 import ca.dnamobile.droidbridgelauncher.renderer.Driver;
@@ -127,6 +129,8 @@ public final class PerInstanceSettingsDialog {
     private TextInputLayout resolutionHeightLayout;
     private TextInputEditText jvmArgsInput;
     private SwitchMaterial distantHorizonsZgcSwitch;
+    @Nullable private SwitchMaterial performanceModeSwitch;
+    @Nullable private LauncherInstance performanceModeInstance;
     private SwitchMaterial customRamSwitch;
     private TextInputEditText ramInput;
     private TextInputLayout ramInputLayout;
@@ -210,6 +214,10 @@ public final class PerInstanceSettingsDialog {
         formScroll.addView(form, matchWrap());
 
         form.addView(createLaunchTargetSection(settings), matchWrap());
+        View performanceModeSection = createPerformanceModeSection();
+        if (performanceModeSection != null) {
+            form.addView(performanceModeSection, matchWrap());
+        }
         View gameEngineSection = createGameEngineSection();
         if (gameEngineSection != null) {
             form.addView(gameEngineSection, matchWrap());
@@ -893,6 +901,79 @@ public final class PerInstanceSettingsDialog {
         return section;
     }
 
+    /**
+     * Per-modpack Performance Mode. Shown only when this instance matches a profile in
+     * assets/modpack_performance_profiles.json (or the external override file). Lists exactly
+     * which visual-only mods the toggle turns off and why.
+     */
+    @Nullable
+    private View createPerformanceModeSection() {
+        LauncherInstance target = LauncherInstanceManager.findByNameOrId(activity, settingsKey);
+        if (target == null) return null;
+        File gameDirectory = target.getGameDirectory();
+        ModpackPerformanceMode.Profile profile;
+        try {
+            profile = ModpackPerformanceMode.detect(activity, target, gameDirectory);
+        } catch (Throwable throwable) {
+            profile = null;
+        }
+        if (profile == null) return null;
+        performanceModeInstance = target;
+
+        LinearLayout section = createSection();
+        addSectionTitle(
+                section,
+                activity.getString(R.string.per_instance_performance_mode_title, profile.name),
+                activity.getString(R.string.per_instance_performance_mode_summary)
+        );
+
+        performanceModeSwitch = new SwitchMaterial(activity);
+        performanceModeSwitch.setText(R.string.per_instance_performance_mode_switch);
+        performanceModeSwitch.setChecked(ModpackPerformanceMode.isEnabled(activity, settingsKey));
+        section.addView(performanceModeSwitch, matchWrap());
+
+        StringBuilder list = new StringBuilder(
+                activity.getString(R.string.per_instance_performance_mode_list_header));
+        for (ModpackPerformanceMode.RuleStatus status
+                : ModpackPerformanceMode.describe(profile, gameDirectory)) {
+            list.append("\n\u2022 ").append(status.rule.name);
+            if (!status.installed) {
+                list.append(" (")
+                        .append(activity.getString(R.string.per_instance_performance_mode_not_installed))
+                        .append(')');
+            } else if (status.keptByUser) {
+                list.append(" (")
+                        .append(activity.getString(R.string.per_instance_performance_mode_kept))
+                        .append(')');
+            }
+            if (!status.rule.reason.isEmpty()) {
+                list.append(" \u2014 ").append(status.rule.reason);
+            }
+        }
+        list.append("\n\n").append(activity.getString(R.string.per_instance_performance_mode_hint));
+
+        TextView details = new TextView(activity);
+        details.setText(list.toString());
+        details.setTextSize(12);
+        details.setTextColor(LauncherDialogStyle.COLOR_TEXT_SECONDARY);
+        details.setPadding(0, dp(6), 0, 0);
+        // Keep the dialog short: the mod list only appears while the toggle is on.
+        details.setVisibility(performanceModeSwitch.isChecked() ? View.VISIBLE : View.GONE);
+        performanceModeSwitch.setOnCheckedChangeListener((button, checked) ->
+                details.setVisibility(checked ? View.VISIBLE : View.GONE));
+        section.addView(details, matchWrap());
+        return section;
+    }
+
+    /** Renames the instance's mods to match the saved Performance Mode toggle, off the UI thread. */
+    private void syncPerformanceModeInBackground(@NonNull LauncherInstance target) {
+        final android.content.Context appContext = activity.getApplicationContext();
+        final File gameDirectory = target.getGameDirectory();
+        final String key = settingsKey;
+        new Thread(() -> ModpackPerformanceMode.sync(appContext, target, gameDirectory, key, null),
+                "DroidBridgePerformanceMode").start();
+    }
+
     private View createJvmArgsSection(@NonNull InstanceLaunchSettings.Settings settings) {
         LinearLayout section = createSection();
         addSectionTitle(section, activity.getString(R.string.per_instance_jvm_args_title), activity.getString(R.string.per_instance_jvm_args_summary));
@@ -1424,6 +1505,12 @@ public final class PerInstanceSettingsDialog {
         // Only the instance's exact ID owns these settings; other aliases can be a
         // shared Minecraft version or a duplicate display name.
         InstanceLaunchSettings.save(activity, settingsKey, settings);
+        if (performanceModeSwitch != null && performanceModeInstance != null) {
+            boolean performanceMode = performanceModeSwitch.isChecked();
+            boolean changed = performanceMode != ModpackPerformanceMode.isEnabled(activity, settingsKey);
+            ModpackPerformanceMode.setEnabled(activity, settingsKey, performanceMode);
+            if (changed) syncPerformanceModeInBackground(performanceModeInstance);
+        }
         LauncherInstance target = LauncherInstanceManager.findByNameOrId(activity, settingsKey);
         if (target != null) {
             GraphicsBackendHelper.applyForSavedInstanceSettings(activity, target, settings);
@@ -1442,10 +1529,13 @@ public final class PerInstanceSettingsDialog {
     private void clearAllAliases() {
         InstanceLaunchSettings.clear(activity, settingsKey);
         EnginePreferences.set(activity, settingsKey, null);
+        boolean hadPerformanceMode = ModpackPerformanceMode.isEnabled(activity, settingsKey);
+        ModpackPerformanceMode.clear(activity, settingsKey);
         LauncherInstance target = LauncherInstanceManager.findByNameOrId(activity, settingsKey);
         if (target != null) {
             GraphicsBackendHelper.applyForSavedInstanceSettings(
                     activity, target, new InstanceLaunchSettings.Settings());
+            if (hadPerformanceMode) syncPerformanceModeInBackground(target);
         }
     }
 

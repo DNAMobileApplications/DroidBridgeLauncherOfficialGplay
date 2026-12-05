@@ -195,6 +195,10 @@ static db_gl_blit_framebuffer_fn g_real_glBlitFramebufferKopper = NULL;
 static db_gl_get_integerv_fn g_real_glGetIntegervKopper = NULL;
 static db_gl_blit_named_framebuffer_fn g_real_glBlitNamedFramebufferKopper = NULL;
 static bool g_droidbridge_logged_kopper_present_scale = false;
+/* Set when the Kopper final-present blit already stretched this frame to the
+ * drawable; gl_bridge.c clears it after each swap and otherwise upscales the
+ * logical frame itself (games that draw straight to the default framebuffer). */
+extern volatile int droidbridge_kopper_present_scaled;
 static bool g_droidbridge_logged_freedreno_dsa_blit = false;
 static bool g_droidbridge_logged_freedreno_present_draw = false;
 static bool g_droidbridge_logged_freedreno_present_draw_failure = false;
@@ -1097,6 +1101,7 @@ static void droidbridge_glBlitNamedFramebuffer_kopper_scale(
         outDstX1 = dstX0 <= dstX1 ? drawableWidth : 0;
         outDstY0 = dstY0 <= dstY1 ? 0 : drawableHeight;
         outDstY1 = dstY0 <= dstY1 ? drawableHeight : 0;
+        droidbridge_kopper_present_scaled = 1;
 
         if (!g_droidbridge_logged_kopper_present_scale
                 || dstWidth != g_present_last_logical_width
@@ -1195,6 +1200,7 @@ static void droidbridge_glBlitFramebuffer_kopper_scale(
         outDstX1 = dstX0 <= dstX1 ? drawableWidth : 0;
         outDstY0 = dstY0 <= dstY1 ? 0 : drawableHeight;
         outDstY1 = dstY0 <= dstY1 ? drawableHeight : 0;
+        droidbridge_kopper_present_scaled = 1;
 
         if (!g_droidbridge_logged_kopper_present_scale
                 || dstWidth != g_present_last_logical_width

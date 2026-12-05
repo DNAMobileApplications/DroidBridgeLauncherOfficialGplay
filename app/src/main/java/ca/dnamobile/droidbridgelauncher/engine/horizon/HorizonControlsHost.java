@@ -123,8 +123,23 @@ public final class HorizonControlsHost {
     @Nullable private FrameLayout root;
     @Nullable private WindowManager.LayoutParams panelParams;
     @Nullable private MinecraftGLSurface inputSurface;
+    /**
+     * Dual-screen mode (EngineDualScreen): the second screen's HUD deck has the touch controls,
+     * so the game screen's are hidden, as GameActivity hides its own for the Java engine.
+     */
+    private boolean dualScreenOwnsControls;
+    /** The second screen's window (EngineDualScreen's deck), for opening the menu there. */
+    @Nullable private java.util.function.Supplier<View> dualScreenMenuHost;
+    /** Run after the menu closed on the second screen (gives the game its focus back). */
+    @Nullable private Runnable afterDualScreenMenu;
     @Nullable private GameCursorOverlay cursorOverlay;
     @Nullable private TouchControlsOverlay touchOverlay;
+    /**
+     * A view drawn over the game under the touch controls (the dual-screen deck's Legacy HUD,
+     * EngineDualScreen): the engine draws into its own window, so anything over the game goes
+     * in this panel.
+     */
+    @Nullable private View gameHudOverlay;
     @Nullable private GamepadInputController gamepad;
     /** The gyroscope camera (Controls settings), as in the Java engine. */
     @Nullable private GyroInputController gyro;
@@ -330,7 +345,7 @@ public final class HorizonControlsHost {
         overlay.setDualScreenBottomHudHotbarMode(false);
         overlay.loadSelectedLayout();
         overlay.applyVirtualMouseLaunchSessionState();
-        overlay.setControlsVisible(ControlsPreferences.isTouchControlsEnabled(activity));
+        applyTouchControlsVisibility(overlay);
         panel.addView(overlay, match);
 
         // The floating cog and FPS badge, above the touch controls as in the Java engine.
@@ -382,7 +397,8 @@ public final class HorizonControlsHost {
         panelParams = params;
         engineDecor = decor;
         inputSurface = surface;
-        centeredGame = EngineWindowLayout.isCentered(activity);
+        // (a fixed game resolution, 4:3 and the like, boxes the game's window the same way)
+        centeredGame = EngineWindowLayout.isBoxed(activity);
         if (centeredGame || followEngineWindow) fitPanel(params, decor);
         windowManager.addView(panel, params);
         applySystemBars(panel);
@@ -397,7 +413,12 @@ public final class HorizonControlsHost {
 
         cursorOverlay = cursor;
         touchOverlay = overlay;
+        if (gameHudOverlay != null) addGameHudOverlay(panel, gameHudOverlay);
         floatingSettings = floating;
+        // dual screen: the second screen has its own settings button and FPS option, so
+        // neither over the game (as GameActivity does for the Java engine)
+        floating.setSuppressed(dualScreenOwnsControls);
+        floating.setFpsSuppressed(dualScreenOwnsControls);
         gameLogOverlay = new HorizonGameLogOverlayController(activity, panel);
         gameLogOverlay.bringToFront();
         floating.bringToFront();
@@ -1033,7 +1054,7 @@ public final class HorizonControlsHost {
         View decor = engineDecor;
         if (destroyed || panel == null || params == null || decor == null) return;
         boolean wasCentered = centeredGame;
-        centeredGame = EngineWindowLayout.isCentered(activity);
+        centeredGame = EngineWindowLayout.isBoxed(activity);
         if ((centeredGame || followEngineWindow || wasCentered) && fitPanel(params, decor)) {
             try {
                 windowManager.updateViewLayout(panel, params);
@@ -1192,8 +1213,163 @@ public final class HorizonControlsHost {
     }
 
     /** The cog and overlay menu button: keep Horizon in lock-step with GameActivity's menu. */
+    /** The touch controls show on the game screen (on, and not moved to a second screen). */
+    private boolean touchControlsWanted() {
+        // Dual screen: the game screen shows them too only with "Touch controls on game/top
+        // screen" on, as GameActivity does for the Java engine.
+        return (!dualScreenOwnsControls
+                || LauncherPreferences.isDualScreenTopTouchControlsEnabled(activity))
+                && ControlsPreferences.isTouchControlsEnabled(activity);
+    }
+
+    /**
+     * Shows or hides the game screen's touch controls: with dual screen on and "Touch controls
+     * on game/top screen" off, none at all (the second screen has them).
+     */
+    private void applyTouchControlsVisibility(@NonNull TouchControlsOverlay overlay) {
+        boolean topHidden = dualScreenOwnsControls
+                && !LauncherPreferences.isDualScreenTopTouchControlsEnabled(activity);
+        overlay.setControlsVisible(touchControlsWanted());
+        overlay.setAllControlsHidden(topHidden);
+    }
+
+    /** EngineDualScreen: where its deck window is, and what to do once the menu closed there. */
+    public void setDualScreenMenuHost(
+            @Nullable java.util.function.Supplier<View> host,
+            @Nullable Runnable afterMenu
+    ) {
+        dualScreenMenuHost = host;
+        afterDualScreenMenu = afterMenu;
+    }
+
+    /** The top-screen touch controls setting changed: show or hide them now. */
+    private void refreshTopTouchControls() {
+        TouchControlsOverlay overlay = touchOverlay;
+        if (overlay == null) return;
+        applyTouchControlsVisibility(overlay);
+        overlay.setAlpha(1f);
+        overlay.requestLayout();
+        overlay.invalidate();
+        overlay.bringToFront();
+        FloatingGameSettingsOverlayController floating = floatingSettings;
+        if (floating != null) floating.bringToFront();
+    }
+
+    /**
+     * Dual-screen mode on or off: while the second screen's deck holds the touch controls,
+     * the game screen shows none.
+     */
+    public void setDualScreenOwnsControls(boolean owns) {
+        dualScreenOwnsControls = owns;
+        Log.i(TAG, "Dual screen owns the touch controls: " + owns + ", game screen copy: "
+                + LauncherPreferences.isDualScreenTopTouchControlsEnabled(activity));
+        FloatingGameSettingsOverlayController floating = floatingSettings;
+        if (floating != null) {
+            floating.setSuppressed(owns);
+            floating.setFpsSuppressed(owns);
+        }
+        TouchControlsOverlay overlay = touchOverlay;
+        if (overlay != null) {
+            applyTouchControlsVisibility(overlay);
+            overlay.requestLayout();
+            overlay.invalidate();
+        }
+    }
+
+    /**
+     * DroidBridge's game view the touch camera and menu clicks go through (no surface of its
+     * own), for the second screen's controls to drive the engine the same way; null before
+     * attach().
+     */
+    @Nullable
+    public MinecraftGLSurface inputSurface() {
+        return inputSurface;
+    }
+
+    /**
+     * Shows {@code view} over the game, above DroidBridge's game view and under the touch
+     * controls and the cog; it should take no touches. Null takes the last one away.
+     */
+    public void setGameHudOverlay(@Nullable View view) {
+        View old = gameHudOverlay;
+        gameHudOverlay = view;
+        FrameLayout panel = root;
+        if (old != null && old != view && old.getParent() instanceof ViewGroup) {
+            ((ViewGroup) old.getParent()).removeView(old);
+        }
+        if (panel != null && view != null) addGameHudOverlay(panel, view);
+    }
+
+    private void addGameHudOverlay(@NonNull FrameLayout panel, @NonNull View view) {
+        if (view.getParent() == panel) return;
+        if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+        View controls = touchOverlay;
+        int at = controls != null ? panel.indexOfChild(controls) : -1;
+        panel.addView(view, at >= 0 ? at : panel.getChildCount(), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    /** The in-game menu (the cog's), for the second screen's menu button. */
+    public void openControlsMenu() {
+        showControlsMenu();
+    }
+
+    /** EngineDualScreen: the second screen's deck view, recorded with "Record both screens". */
+    @Nullable private java.util.function.Supplier<View> dualScreenRecordingView;
+    private boolean recordingStateReceiverRegistered;
+    /** The game recording stopped (in its own process): stop the second screen's with it. */
+    private final android.content.BroadcastReceiver recordingStateReceiver =
+            new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null || !GameRecordingService.ACTION_STATE.equals(intent.getAction())) return;
+                    String state = intent.getStringExtra(GameRecordingService.EXTRA_STATE);
+                    if (GameRecordingService.STATE_STOPPED.equals(state)
+                            || GameRecordingService.STATE_ERROR.equals(state)) {
+                        ca.dnamobile.droidbridgelauncher.recording.DualScreenRecordingSession.stopAsync();
+                    }
+                }
+            };
+
+    public void setDualScreenRecordingView(@Nullable java.util.function.Supplier<View> view) {
+        dualScreenRecordingView = view;
+    }
+
+    private void registerRecordingStateReceiver() {
+        if (recordingStateReceiverRegistered) return;
+        try {
+            android.content.IntentFilter filter =
+                    new android.content.IntentFilter(GameRecordingService.ACTION_STATE);
+            if (Build.VERSION.SDK_INT >= 33) {
+                activity.registerReceiver(recordingStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                activity.registerReceiver(recordingStateReceiver, filter);
+            }
+            recordingStateReceiverRegistered = true;
+        } catch (Throwable throwable) {
+            Log.w(TAG, "Could not watch the recording state", throwable);
+        }
+    }
+
+    private void unregisterRecordingStateReceiver() {
+        if (!recordingStateReceiverRegistered) return;
+        recordingStateReceiverRegistered = false;
+        try {
+            activity.unregisterReceiver(recordingStateReceiver);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** The in-game menu while it is open (its buttons close it rather than opening another). */
+    @Nullable private AlertDialog controlsMenuDialog;
+
     private void showControlsMenu() {
         if (destroyed || activity.isFinishing()) return;
+        AlertDialog open = controlsMenuDialog;
+        if (open != null && open.isShowing()) {
+            dismissDialog(open);
+            return;
+        }
 
         LauncherDialogStyle.syncSelectedLauncherTheme(activity);
         boolean touchEnabled = ControlsPreferences.isTouchControlsEnabled(activity);
@@ -1315,12 +1491,14 @@ public final class HorizonControlsHost {
                 () -> {
                     dismissDialog(dialogRef[0]);
                     GamepadMappingDialog.show(activity, () -> activity.runOnUiThread(() -> {
+                        // the Game resolution scale slider updates live, as for the Java engine
+                        input.setRenderScale(EngineWindowLayout.liveRenderScalePercent(activity));
                         GamepadInputController controller = gamepad;
                         if (controller != null) controller.onMappingsChanged();
                         TouchControlsOverlay overlay = touchOverlay;
                         if (overlay != null) {
                             overlay.loadSelectedLayout();
-                            overlay.setControlsVisible(ControlsPreferences.isTouchControlsEnabled(activity));
+                            applyTouchControlsVisibility(overlay);
                             overlay.refreshRuntimeVisibilityPreferences();
                             overlay.invalidate();
                             overlay.bringToFront();
@@ -1346,11 +1524,43 @@ public final class HorizonControlsHost {
                     ControlsPreferences.setTouchControlsEnabled(activity, enabled);
                     TouchControlsOverlay overlay = touchOverlay;
                     if (overlay != null) {
-                        overlay.setControlsVisible(enabled);
+                        applyTouchControlsVisibility(overlay);
                         overlay.setAlpha(1f);
                         overlay.bringToFront();
                     }
                 }));
+
+        if (LauncherPreferences.isDualScreenSupportEnabled(activity)) {
+            boolean topTouchControls = LauncherPreferences.isDualScreenTopTouchControlsEnabled(activity);
+            content.addView(buildInGameDialogAction(
+                    topTouchControls
+                            ? "Hide touch controls on game/top screen"
+                            : "Show touch controls on game/top screen",
+                    "While the second screen holds the controls, optionally show the active touch layout over the game too. The second screen's controls are unchanged.",
+                    false,
+                    () -> {
+                        dismissDialog(dialogRef[0]);
+                        boolean enabled = !LauncherPreferences.isDualScreenTopTouchControlsEnabled(activity);
+                        LauncherPreferences.setDualScreenTopTouchControlsEnabled(activity, enabled);
+                        refreshTopTouchControls();
+                        Toast.makeText(activity,
+                                enabled
+                                        ? "Top-screen touch controls enabled"
+                                        : "Top-screen touch controls disabled",
+                                Toast.LENGTH_SHORT).show();
+                    }));
+
+            content.addView(buildInGameDialogAction(
+                    "Settings menu screen: " + ca.dnamobile.droidbridgelauncher.dualscreen
+                            .DualScreenMenuPlacement.label(LauncherPreferences.getDualScreenMenuDisplay(activity)),
+                    "Choose whether this menu opens on the internal or the external display.",
+                    false,
+                    () -> {
+                        dismissDialog(dialogRef[0]);
+                        ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement
+                                .showChoice(activity, null);
+                    }));
+        }
 
         content.addView(buildInGameDialogAction(
                 "Edit touch controls",
@@ -1364,7 +1574,7 @@ public final class HorizonControlsHost {
                                     TouchControlsOverlay overlay = touchOverlay;
                                     if (overlay != null) {
                                         overlay.loadSelectedLayout();
-                                        overlay.setControlsVisible(ControlsPreferences.isTouchControlsEnabled(activity));
+                                        applyTouchControlsVisibility(overlay);
                                         overlay.refreshRuntimeVisibilityPreferences();
                                         overlay.invalidate();
                                     }
@@ -1445,11 +1655,24 @@ public final class HorizonControlsHost {
                 false,
                 () -> Toast.makeText(activity, graphicsSummary(), Toast.LENGTH_LONG).show()));
 
-        AlertDialog dialog = LauncherDialogStyle.builder(activity)
+        // Dual screen: open on the display chosen in Launcher Settings (default: as before).
+        java.util.function.Supplier<View> hostSource = dualScreenMenuHost;
+        View menuHost = ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement.chooseHost(
+                activity, root, hostSource != null ? hostSource.get() : null);
+        AlertDialog dialog = LauncherDialogStyle.builder(
+                        ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement
+                                .contextFor(menuHost, activity))
                 .setView(scrollView)
                 .create();
+        ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement.attach(dialog, menuHost);
         dialogRef[0] = dialog;
+        controlsMenuDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
+            if (controlsMenuDialog == dialog) controlsMenuDialog = null;
+            if (menuHost != null) {
+                Runnable after = afterDualScreenMenu;
+                if (after != null) after.run();
+            }
             syncGrabStateFromEngine();
             FrameLayout panel = root;
             if (panel != null) panel.postDelayed(this::syncGrabStateFromEngine, 16L);
@@ -1534,7 +1757,7 @@ public final class HorizonControlsHost {
                 if (overlay != null) {
                     overlay.loadSelectedLayout();
                     overlay.applyVirtualMouseLaunchSessionState();
-                    overlay.setControlsVisible(ControlsPreferences.isTouchControlsEnabled(activity));
+                    applyTouchControlsVisibility(overlay);
                     overlay.refreshRuntimeVisibilityPreferences();
                     overlay.invalidate();
                     overlay.bringToFront();
@@ -1703,9 +1926,40 @@ public final class HorizonControlsHost {
         int height = Math.max(2, metrics.heightPixels);
         if ((width & 1) != 0) width--;
         if ((height & 1) != 0) height--;
+
+        // "Record both screens" (Launcher Settings > Recording), as GameActivity does for Java:
+        // the second screen's deck is recorded from its views into its own matched MP4.
+        boolean wantsBothScreens = LauncherPreferences.isDualScreenSupportEnabled(activity)
+                && RecordingPreferences.isRecordBothScreensEnabled(activity);
+        if (wantsBothScreens) {
+            java.util.function.Supplier<View> source = dualScreenRecordingView;
+            View secondScreenView = dualScreenOwnsControls && source != null ? source.get() : null;
+            if (secondScreenView != null) {
+                registerRecordingStateReceiver();
+                ca.dnamobile.droidbridgelauncher.recording.DualScreenRecordingSession.StartResult second =
+                        ca.dnamobile.droidbridgelauncher.recording.DualScreenRecordingSession
+                                .start(activity, secondScreenView);
+                if (!second.success) {
+                    Toast.makeText(activity,
+                            "Second-screen recording could not start ("
+                                    + (second.errorMessage == null ? "unknown error" : second.errorMessage)
+                                    + "). The game screen will still be recorded.",
+                            Toast.LENGTH_LONG).show();
+                }
+            } else {
+                Toast.makeText(activity,
+                        "Record both screens is enabled, but no active DroidBridge second-screen HUD was found. Recording the game screen only.",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+
         GameRecordingService.start(activity, Activity.RESULT_OK, projectionData,
                 width, height, Math.max(1, metrics.densityDpi));
-        Toast.makeText(activity, "Starting Minecraft recording...", Toast.LENGTH_SHORT).show();
+        Toast.makeText(activity,
+                ca.dnamobile.droidbridgelauncher.recording.DualScreenRecordingSession.isRecording()
+                        ? "Starting dual-screen recording..."
+                        : "Starting Minecraft recording...",
+                Toast.LENGTH_SHORT).show();
     }
 
     private void showStopGameRecordingDialog() {
@@ -1730,6 +1984,7 @@ public final class HorizonControlsHost {
                 positive.setOnClickListener(v -> {
                     dialog.dismiss();
                     GameRecordingService.stop(activity);
+                    ca.dnamobile.droidbridgelauncher.recording.DualScreenRecordingSession.stopAsync();
                     Toast.makeText(activity, "Finishing recording...", Toast.LENGTH_SHORT).show();
                 });
             }
@@ -1769,6 +2024,7 @@ public final class HorizonControlsHost {
             Log.w(TAG, "Could not preserve Horizon latest log during force close", throwable);
         }
         if (GameRecordingService.isRecordingOrStarting()) GameRecordingService.stop(activity);
+        ca.dnamobile.droidbridgelauncher.recording.DualScreenRecordingSession.stopAsync();
         try {
             Intent launcher = new Intent(activity, DroidBridgeLaunchActivity.class);
             launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -1983,7 +2239,7 @@ public final class HorizonControlsHost {
         TouchControlsOverlay overlay = touchOverlay;
         if (overlay != null) {
             overlay.loadSelectedLayout();
-            overlay.setControlsVisible(ControlsPreferences.isTouchControlsEnabled(activity));
+            applyTouchControlsVisibility(overlay);
             overlay.refreshRuntimeVisibilityPreferences();
             overlay.invalidate();
         }
@@ -2040,6 +2296,8 @@ public final class HorizonControlsHost {
         if (destroyed) return;
         destroyed = true;
         Choreographer.getInstance().removeFrameCallback(grabPoll);
+        ca.dnamobile.droidbridgelauncher.recording.DualScreenRecordingSession.stopAsync();
+        unregisterRecordingStateReceiver();
         HorizonRecordingFrames frames = recordingFrames;
         recordingFrames = null;
         if (frames != null) {

@@ -2225,16 +2225,7 @@ final class DualScreenControlsView extends View {
                         slot.right - dp(3), slot.bottom - dp(3), Math.max(dp(1f), slot.width() / 22f));
             }
 
-            if (item.maxDamage > 0 && item.damage >= 0) {
-                float durability = clamp01(1f - (item.damage / (float) Math.max(1, item.maxDamage)));
-                RectF bar = new RectF(slot.left + dp(8), slot.bottom - dp(14), slot.right - dp(8), slot.bottom - dp(9));
-                fill.setStyle(Paint.Style.FILL);
-                fill.setColor(Color.rgb(45, 38, 35));
-                canvas.drawRect(bar, fill);
-                scratch.set(bar.left, bar.top, bar.left + bar.width() * durability, bar.bottom);
-                fill.setColor(durability > 0.5f ? Color.rgb(78, 220, 72) : durability > 0.25f ? Color.rgb(230, 202, 61) : Color.rgb(225, 67, 55));
-                canvas.drawRect(scratch, fill);
-            }
+            drawVanillaDurabilityBar(canvas, slot, item);
 
             // 1.0.112: do not draw per-slot + global selection outlines together.
             // That created the double border around the selected item.
@@ -2303,17 +2294,30 @@ final class DualScreenControlsView extends View {
             drawMinecraftItemCount(canvas, String.valueOf(item.count),
                     offhandSlot.right - dp(2), offhandSlot.bottom - dp(3), Math.max(dp(1f), offhandSlot.width() / 22f));
         }
-        if (item.maxDamage > 0 && item.damage >= 0) {
-            float durability = clamp01(1f - (item.damage / (float) Math.max(1, item.maxDamage)));
-            float inset = side * 0.16f;
-            scratch.set(offhandSlot.left + inset, offhandSlot.bottom - dp(9), offhandSlot.right - inset, offhandSlot.bottom - dp(6));
-            fill.setStyle(Paint.Style.FILL);
-            fill.setColor(Color.rgb(45, 38, 35));
-            canvas.drawRect(scratch, fill);
-            scratch2.set(scratch.left, scratch.top, scratch.left + scratch.width() * durability, scratch.bottom);
-            fill.setColor(durability > 0.5f ? Color.rgb(78, 220, 72) : durability > 0.25f ? Color.rgb(230, 202, 61) : Color.rgb(225, 67, 55));
-            canvas.drawRect(scratch2, fill);
-        }
+        drawVanillaDurabilityBar(canvas, offhandSlot, item);
+    }
+
+    /**
+     * Minecraft's item durability bar, as the game draws it: only for damaged items, 13x2 GUI pixels at (2, 13) of the
+     * 16x16 item area, black background, a 1-pixel coloured line whose length and hue (green to red) follow the
+     * remaining durability. {@code slot} is the 18/20-pixel slot; the item area is its centre 16/20.
+     */
+    private void drawVanillaDurabilityBar(@NonNull Canvas canvas, @NonNull RectF slot, @NonNull HudItem item) {
+        if (item.maxDamage <= 0 || item.damage <= 0) return;
+        float u = Math.min(slot.width(), slot.height()) / 20f;
+        float itemLeft = slot.centerX() - 8f * u;
+        float itemTop = slot.centerY() - 8f * u;
+        float frac = clamp01((item.maxDamage - item.damage) / (float) item.maxDamage);
+        int width = Math.round(13f - item.damage * 13f / item.maxDamage);
+        width = Math.max(0, Math.min(13, width));
+        float left = Math.round(itemLeft + 2f * u);
+        float top = Math.round(itemTop + 13f * u);
+        float px = Math.max(1f, Math.round(u));
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(Color.BLACK);
+        canvas.drawRect(left, top, left + 13f * px, top + 2f * px, fill);
+        fill.setColor(Color.HSVToColor(new float[]{frac * 120f, 1f, 1f}));
+        canvas.drawRect(left, top, left + width * px, top + px, fill);
     }
 
     private void syncSelectedSlotFromHudState() {
@@ -2395,6 +2399,19 @@ final class DualScreenControlsView extends View {
         int border = selected ? Color.rgb(255, 246, 190) : Color.rgb(74, 82, 96);
         if (drawBackplate) drawRoundRect(canvas, icon, Color.rgb(31, 34, 42), border, 8f);
         scratch2.set(icon.left + dp(0.75f), icon.top + dp(0.75f), icon.right - dp(0.75f), icon.bottom - dp(0.75f));
+
+        // The Rust engines (Rust Craft, Horizon) draw each item's picture themselves, exactly
+        // as their own GUI draws it, and mark it iconMode "engine": shown as it is, first.
+        // (The Java engine's mod never writes this mode, so its icons go the usual way.)
+        if ("engine".equalsIgnoreCase(item.iconMode)) {
+            Bitmap engineIcon = loadItemIcon(item.iconPath);
+            if (engineIcon != null && !engineIcon.isRecycled()) {
+                fill.setFilterBitmap(false);
+                fill.setDither(false);
+                drawSizeCorrectedHotbarIcon(canvas, engineIcon, scratch2, key);
+                return;
+            }
+        }
 
         // live_stack is authoritative for special/entity-style stacks: Minecraft renders it
         // through its real GUI pipeline, the file bridge transports PNG bytes, Android decodes/caches a Bitmap, and this view draws that Bitmap.
@@ -6441,6 +6458,191 @@ final class DualScreenControlsView extends View {
         stroke.setStrokeWidth(dp(1.2f));
         stroke.setColor(strokeColor);
         canvas.drawRoundRect(bounds, radius, radius, stroke);
+    }
+
+    // ------------------------------------------------------------------ crafting menu support
+    // Used by DualScreenCraftMenuView, which draws the two-screen crafting menu above this view.
+    // Additive only: these reuse the HUD's existing item icon and Minecraft font paths.
+
+    @NonNull private final HashMap<String, HudItem> craftMenuItemCache = new HashMap<>();
+    /** Menu icons already redrawn by the game for the current icon version (see setCraftMenuIconVersion). */
+    @NonNull private final HashSet<String> craftMenuRedrawnIcons = new HashSet<>();
+    private int craftMenuIconVersion = Integer.MIN_VALUE;
+
+    /** The mod's "iconVersion": when it changes, every menu icon is drawn again by the game. */
+    void setCraftMenuIconVersion(int version) {
+        if (version == craftMenuIconVersion) return;
+        craftMenuIconVersion = version;
+        craftMenuRedrawnIcons.clear();
+    }
+    @Nullable private Bitmap craftMenuFontWidthsSource;
+    @Nullable private int[] craftMenuFontWidths;
+    @NonNull private final Paint craftMenuTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    @NonNull private final Rect craftMenuSrc = new Rect();
+    @NonNull private final RectF craftMenuDst = new RectF();
+    @NonNull private final RectF craftMenuIcon = new RectF();
+
+    void getCraftMenuHotbarBounds(@NonNull RectF out) {
+        out.set(hotbarOuter);
+    }
+
+    /** True when the HUD draws its own hotbar (live in-world state). Otherwise the crafting menu asks for one. */
+    boolean isCraftMenuHotbarLive() {
+        return shouldDrawCompactGameHud();
+    }
+
+    /**
+     * The hotbar strip for the crafting menu while the live HUD is hidden (state briefly stale): the last known
+     * items, or the empty vanilla hotbar, so the strip above the menu never shows up blank.
+     */
+    void drawCraftMenuHotbar(@NonNull Canvas canvas) {
+        if (hotbarOuter.isEmpty()) return;
+        if (hudState != null) {
+            drawHotbar(canvas);
+            return;
+        }
+        if (!drawMinecraftHotbarChrome(canvas)) {
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(Color.argb(205, 12, 12, 12));
+            canvas.drawRect(hotbarOuter, fill);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(Math.max(1f, dp(1f)));
+            stroke.setColor(Color.rgb(120, 120, 120));
+            for (RectF slot : hotbarSlots) canvas.drawRect(slot, stroke);
+        }
+    }
+
+    /**
+     * Draws a crafting-menu item. Prefers the game's own render of the item from the icon mailbox (requested by
+     * plain item id; crisp, exactly as Minecraft draws it). Until that arrives, the HUD's usual Android icon path
+     * is used. Returns true when the game's own icon was drawn.
+     */
+    boolean drawCraftMenuItem(@NonNull Canvas canvas, @NonNull RectF bounds, @NonNull String itemId,
+                              @Nullable String name, int count) {
+        DualScreenLiveBridge bridge = liveIconBridge;
+        if (bridge != null && bridge.isProtocolReady()) {
+            String key = itemId.trim().toLowerCase(Locale.ROOT);
+            if (key.indexOf(':') < 0) key = "minecraft:" + key;
+            // Once per launcher run and icon version, drop any saved PNG (it may come from an older mod build)
+            // and have the game draw the icon again.
+            if (craftMenuRedrawnIcons.add(key)) {
+                if (craftMenuRedrawnIcons.size() > 4000) craftMenuRedrawnIcons.clear();
+                bridge.requestIconRedraw(key);
+            }
+            Bitmap live = bridge.getIcon(key);
+            if (live != null && !live.isRecycled()) {
+                fill.setFilterBitmap(false);
+                fill.setDither(false);
+                canvas.drawBitmap(live, null, bounds, fill);
+                if (count > 1) {
+                    drawMinecraftItemCount(canvas, String.valueOf(count), bounds.right, bounds.bottom,
+                            Math.max(1f, bounds.width() / 16f));
+                }
+                return true;
+            }
+            bridge.requestIcon(key);
+        }
+        // Stand-in until the game's icon arrives. Chests get a painted closed chest instead of the generic one.
+        Bitmap chest = CraftMenuChestIcon.get(itemId);
+        if (chest != null) {
+            fill.setFilterBitmap(true);
+            fill.setDither(false);
+            canvas.drawBitmap(chest, null, bounds, fill);
+            fill.setFilterBitmap(false);
+            if (count > 1) {
+                drawMinecraftItemCount(canvas, String.valueOf(count), bounds.right, bounds.bottom,
+                        Math.max(1f, bounds.width() / 16f));
+            }
+            return false;
+        }
+        drawCraftMenuItemFallback(canvas, bounds, itemId, name, count);
+        return false;
+    }
+
+    private void drawCraftMenuItemFallback(@NonNull Canvas canvas, @NonNull RectF bounds, @NonNull String itemId,
+                                           @Nullable String name, int count) {
+        String cacheKey = itemId + '|' + count;
+        HudItem item = craftMenuItemCache.get(cacheKey);
+        if (item == null) {
+            if (craftMenuItemCache.size() > 600) craftMenuItemCache.clear();
+            item = new HudItem(name == null ? "" : name, itemId, "", "", Math.max(1, count), -1, -1);
+            craftMenuItemCache.put(cacheKey, item);
+        }
+        craftMenuIcon.set(bounds);
+        drawItemGlyph(canvas, craftMenuIcon, item, false, false);
+        if (count > 1) {
+            drawMinecraftItemCount(canvas, String.valueOf(count), bounds.right, bounds.bottom,
+                    Math.max(1f, bounds.width() / 16f));
+        }
+    }
+
+    float measureCraftMenuText(@NonNull String value, float pixel) {
+        Bitmap font = obtainMinecraftAsciiFontBitmap();
+        int[] widths = craftMenuGlyphWidths(font);
+        if (font == null || widths == null) {
+            craftMenuTextPaint.setTypeface(android.graphics.Typeface.MONOSPACE);
+            craftMenuTextPaint.setTextSize(8f * pixel);
+            return craftMenuTextPaint.measureText(value);
+        }
+        float cellScale = pixel * 8f / Math.max(1, font.getHeight() / 16);
+        float out = 0f;
+        for (int i = 0; i < value.length(); i++) out += (widths[value.charAt(i) & 0xFF] + 1) * cellScale;
+        return Math.max(0f, out - cellScale);
+    }
+
+    /** Draws text with Minecraft's font; pixel = screen pixels per font pixel; top-left anchored. */
+    void drawCraftMenuText(@NonNull Canvas canvas, @NonNull String value, float x, float top,
+                           float pixel, int color, int shadowColor) {
+        if (shadowColor != 0) drawCraftMenuTextOnce(canvas, value, x + pixel, top + pixel, pixel, shadowColor);
+        drawCraftMenuTextOnce(canvas, value, x, top, pixel, color);
+    }
+
+    private void drawCraftMenuTextOnce(@NonNull Canvas canvas, @NonNull String value, float x, float top,
+                                       float pixel, int color) {
+        Bitmap font = obtainMinecraftAsciiFontBitmap();
+        int[] widths = craftMenuGlyphWidths(font);
+        if (font == null || widths == null) {
+            craftMenuTextPaint.setTypeface(android.graphics.Typeface.create(
+                    android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD));
+            craftMenuTextPaint.setTextSize(8f * pixel);
+            craftMenuTextPaint.setColor(color);
+            craftMenuTextPaint.setColorFilter(null);
+            canvas.drawText(value, x, top + 7f * pixel, craftMenuTextPaint);
+            return;
+        }
+        int cellW = Math.max(1, font.getWidth() / 16);
+        int cellH = Math.max(1, font.getHeight() / 16);
+        float cellScale = pixel * 8f / cellH;
+        craftMenuTextPaint.setFilterBitmap(false);
+        craftMenuTextPaint.setDither(false);
+        craftMenuTextPaint.setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
+        for (int i = 0; i < value.length(); i++) {
+            int glyph = value.charAt(i) & 0xFF;
+            int w = widths[glyph];
+            if (glyph != ' ') {
+                int col = glyph & 15;
+                int row = (glyph >>> 4) & 15;
+                craftMenuSrc.set(col * cellW, row * cellH, col * cellW + w, row * cellH + cellH);
+                craftMenuDst.set(x, top, x + w * cellScale, top + cellH * cellScale);
+                canvas.drawBitmap(font, craftMenuSrc, craftMenuDst, craftMenuTextPaint);
+            }
+            x += (w + 1) * cellScale;
+        }
+        craftMenuTextPaint.setColorFilter(null);
+    }
+
+    @Nullable
+    private int[] craftMenuGlyphWidths(@Nullable Bitmap font) {
+        if (font == null || font.isRecycled() || font.getWidth() < 16 || font.getHeight() < 16) return null;
+        if (font == craftMenuFontWidthsSource && craftMenuFontWidths != null) return craftMenuFontWidths;
+        int[] widths = new int[256];
+        int cellW = Math.max(1, font.getWidth() / 16);
+        for (int g = 0; g < 256; g++) {
+            widths[g] = g == ' ' ? Math.max(1, cellW / 2) : minecraftAsciiGlyphWidth(font, g);
+        }
+        craftMenuFontWidthsSource = font;
+        craftMenuFontWidths = widths;
+        return widths;
     }
 
     @Override

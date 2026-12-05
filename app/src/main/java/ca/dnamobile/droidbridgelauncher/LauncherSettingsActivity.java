@@ -367,6 +367,7 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
     @Nullable private TextView textDualScreenTouchScaleSummary;
     @Nullable private com.google.android.material.switchmaterial.SwitchMaterial switchDualScreenTopTouchControls;
     @Nullable private TextView textDualScreenTopTouchControlsSummary;
+    @Nullable private MaterialButton buttonDualScreenMenuDisplay;
     @Nullable private MaterialButton buttonDualScreenBackground;
     @Nullable private TextView textDualScreenBackgroundSummary;
     @Nullable private MaterialButton buttonDualScreenMapFrame;
@@ -375,6 +376,8 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
     @Nullable private MaterialCardView cardRecordingSettings;
     @Nullable private com.google.android.material.switchmaterial.SwitchMaterial switchRecordingBothScreens;
     @Nullable private TextView textRecordingBothScreensSummary;
+    @Nullable private com.google.android.material.switchmaterial.SwitchMaterial switchRecordingCombineScreens;
+    @Nullable private TextView textRecordingCombineScreensSummary;
     private volatile boolean runtimeComponentsReinstalling;
     private TextView textTouchButtonPressedAlpha;
     private SeekBar sliderTouchButtonPressedAlpha;
@@ -2055,6 +2058,7 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
         });
 
         setupSustainedPerformanceSettings();
+        setupPerformanceLoggerSettings();
         setupHighRefreshRateSettings();
         setupGameDisplaySettings();
     }
@@ -2092,6 +2096,22 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
                 return;
             }
             LauncherPreferences.setSustainedPerformanceEnabled(this, isChecked);
+        });
+    }
+
+    private void setupPerformanceLoggerSettings() {
+        boolean enabled = LauncherPreferences.isPerformanceLoggerEnabled(this);
+        binding.switchPerformanceLogger.setOnCheckedChangeListener(null);
+        binding.switchPerformanceLogger.setChecked(enabled);
+        binding.switchPerformanceLogger.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            LauncherPreferences.setPerformanceLoggerEnabled(this, isChecked);
+            Toast.makeText(
+                    this,
+                    isChecked
+                            ? R.string.settings_performance_logger_enabled_toast
+                            : R.string.settings_performance_logger_disabled_toast,
+                    Toast.LENGTH_SHORT
+            ).show();
         });
     }
 
@@ -4831,6 +4851,7 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
             if (buttonDualScreenHudLayout != null) buttonDualScreenHudLayout.setEnabled(isChecked);
             if (buttonDualScreenTouchScale != null) buttonDualScreenTouchScale.setEnabled(isChecked);
             if (switchDualScreenTopTouchControls != null) switchDualScreenTopTouchControls.setEnabled(isChecked);
+            if (buttonDualScreenMenuDisplay != null) buttonDualScreenMenuDisplay.setEnabled(isChecked);
             if (buttonDualScreenBackground != null) buttonDualScreenBackground.setEnabled(isChecked);
             if (buttonDualScreenMapFrame != null) buttonDualScreenMapFrame.setEnabled(isChecked);
             refreshRecordingDualScreenOption();
@@ -4860,6 +4881,7 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
         installDualScreenBackgroundSetting();
         installDualScreenMapFrameSetting();
         installDualScreenTopTouchControlsSetting();
+        installDualScreenMenuDisplaySetting();
 
         updateAndroidBackButtonActionButtonText();
         binding.buttonAndroidBackAction.setOnClickListener(view -> showAndroidBackButtonActionDialog());
@@ -10682,6 +10704,38 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
         content.addView(bothScreensSummary, bothSummaryParams);
         textRecordingBothScreensSummary = bothScreensSummary;
 
+        // Optional: also save both screens stacked in one video (DualScreenVideoCombiner).
+        com.google.android.material.switchmaterial.SwitchMaterial combineScreens =
+                new com.google.android.material.switchmaterial.SwitchMaterial(this);
+        combineScreens.setTag("recording_combine_both_screens");
+        combineScreens.setChecked(RecordingPreferences.isCombineBothScreensEnabled(this));
+        combineScreens.setText(combineScreens.isChecked()
+                ? "Combine both screens into one video: On" : "Combine both screens into one video: Off");
+        combineScreens.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            RecordingPreferences.setCombineBothScreensEnabled(this, isChecked);
+            combineScreens.setText(isChecked
+                    ? "Combine both screens into one video: On" : "Combine both screens into one video: Off");
+        });
+        content.addView(combineScreens, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        switchRecordingCombineScreens = combineScreens;
+
+        TextView combineSummary = new TextView(this);
+        combineSummary.setText("After recording, also save one MP4 with the Minecraft screen stacked above the "
+                + "second screen, each at its own size and centered (for example 1920 x 2160 on an AYN Thor). "
+                + "The two separate videos are kept. Needs Record both screens.");
+        combineSummary.setTextSize(13f);
+        LinearLayout.LayoutParams combineSummaryParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        combineSummaryParams.topMargin = dp(2);
+        combineSummaryParams.bottomMargin = dp(10);
+        content.addView(combineSummary, combineSummaryParams);
+        textRecordingCombineScreensSummary = combineSummary;
+
         com.google.android.material.switchmaterial.SwitchMaterial hideTouch =
                 new com.google.android.material.switchmaterial.SwitchMaterial(this);
         hideTouch.setTag("recording_hide_touch_controls");
@@ -10727,6 +10781,8 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
         int visibility = dualScreenEnabled ? View.VISIBLE : View.GONE;
         toggle.setVisibility(visibility);
         summary.setVisibility(visibility);
+        if (switchRecordingCombineScreens != null) switchRecordingCombineScreens.setVisibility(visibility);
+        if (textRecordingCombineScreensSummary != null) textRecordingCombineScreensSummary.setVisibility(visibility);
         if (!dualScreenEnabled) return;
 
         boolean enabled = RecordingPreferences.isRecordBothScreensEnabled(this);
@@ -11118,6 +11174,71 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
         }
 
         updateDualScreenTopTouchControlsSettingUi();
+    }
+
+    /** Dual screen: which display the in-game settings menu opens on (Java and engines). */
+    private void installDualScreenMenuDisplaySetting() {
+        if (binding == null || binding.switchDualScreenSwap == null) return;
+        android.view.ViewParent rawParent = binding.switchDualScreenSwap.getParent();
+        if (!(rawParent instanceof ViewGroup)) return;
+
+        ViewGroup parent = (ViewGroup) rawParent;
+        final String buttonTag = "dual_screen_menu_display_button";
+        final String summaryTag = "dual_screen_menu_display_summary";
+
+        View existingButton = parent.findViewWithTag(buttonTag);
+        if (existingButton instanceof MaterialButton) {
+            buttonDualScreenMenuDisplay = (MaterialButton) existingButton;
+        } else {
+            MaterialButton button = new MaterialButton(
+                    this,
+                    null,
+                    com.google.android.material.R.attr.materialButtonOutlinedStyle
+            );
+            button.setTag(buttonTag);
+            button.setAllCaps(false);
+            button.setOnClickListener(view -> ca.dnamobile.droidbridgelauncher.dualscreen
+                    .DualScreenMenuPlacement.showChoice(this, this::updateDualScreenMenuDisplaySettingUi));
+
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            params.topMargin = dp(10);
+            int anchorIndex = textDualScreenTopTouchControlsSummary != null
+                    ? parent.indexOfChild(textDualScreenTopTouchControlsSummary)
+                    : (switchDualScreenTopTouchControls != null
+                    ? parent.indexOfChild(switchDualScreenTopTouchControls)
+                    : parent.getChildCount() - 1);
+            parent.addView(button, Math.min(parent.getChildCount(), Math.max(0, anchorIndex + 1)), params);
+            buttonDualScreenMenuDisplay = button;
+        }
+
+        if (!(parent.findViewWithTag(summaryTag) instanceof TextView)) {
+            TextView summary = new TextView(this);
+            summary.setTag(summaryTag);
+            summary.setText("Choose whether the in-game settings menu opens on the internal or the "
+                    + "external display while dual screen is on (Java, Rust Craft and Horizon).");
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            params.topMargin = dp(2);
+            int buttonIndex = buttonDualScreenMenuDisplay == null
+                    ? parent.getChildCount() - 1
+                    : parent.indexOfChild(buttonDualScreenMenuDisplay);
+            parent.addView(summary, Math.min(parent.getChildCount(), buttonIndex + 1), params);
+        }
+
+        updateDualScreenMenuDisplaySettingUi();
+    }
+
+    private void updateDualScreenMenuDisplaySettingUi() {
+        if (buttonDualScreenMenuDisplay == null) return;
+        buttonDualScreenMenuDisplay.setEnabled(LauncherPreferences.isDualScreenSupportEnabled(this));
+        buttonDualScreenMenuDisplay.setText("In-game settings menu screen: "
+                + ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement.label(
+                LauncherPreferences.getDualScreenMenuDisplay(this)));
     }
 
     private void updateDualScreenTopTouchControlsSettingUi() {

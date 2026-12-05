@@ -1,5 +1,6 @@
 package ca.dnamobile.droidbridgelauncher.agent;
 
+import java.io.PrintStream;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.security.ProtectionDomain;
@@ -46,6 +47,16 @@ public final class StartInjectors {
                 }
             }
         }, false);
+
+        // Silent-hang diagnostics. Captures the raw stdout now, before Minecraft
+        // swaps System.out for its log4j [STDOUT] stream, so dumps land in
+        // latestlog unprefixed. Never allowed to break the launch.
+        try {
+            PrintStream rawOut = System.out;
+            DroidBridgeHangWatchdog.start(rawOut);
+        } catch (Throwable throwable) {
+            System.out.println("DroidBridge Agent: hang watchdog not started: " + throwable);
+        }
     }
 
     static Instrumentation instrumentation() {

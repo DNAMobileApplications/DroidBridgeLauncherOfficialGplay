@@ -132,13 +132,94 @@ final class DualScreenPresentation extends Presentation {
         super.onDisplayRemoved();
     }
 
+    /**
+     * GammaOS (Retroid Pocket Duo / Duo Lite) gives Android's key focus to whichever screen was
+     * touched last. A non-focusable deck left the bottom screen with no window to take the
+     * controller's buttons, so they waited there; GammaOS then read Back/Mode as held down and
+     * after 10 seconds force-closed DroidBridge ("BACK/MODE hold emergency exit"). So on GammaOS
+     * the deck stays focusable and hands every controller button and stick on to the game, as
+     * if the game screen had them (not while its keyboard is open).
+     */
+    private boolean forwardsInputToGame() {
+        return gammaOs && !dualScreenImeActive && hostActivity != null && !hostActivity.isFinishing();
+    }
+
+    private final boolean gammaOs = isGammaOs();
+
+    private boolean forwardLogged;
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (gammaOs) {
+            android.util.Log.i("DroidBridgeDualDeck", "GammaOS: bottom screen window focus " + hasFocus
+                    + " (forwarding to the game " + forwardsInputToGame() + ")");
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(@NonNull android.view.KeyEvent event) {
+        if (forwardsInputToGame()) {
+            if (!forwardLogged) {
+                forwardLogged = true;
+                android.util.Log.i("DroidBridgeDualDeck",
+                        "GammaOS: controller input on the bottom screen passed to the game");
+            }
+            try {
+                hostActivity.dispatchKeyEvent(event);
+            } catch (Throwable ignored) {
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(@NonNull android.view.MotionEvent event) {
+        if (forwardsInputToGame()
+                && (event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)
+                || event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD))) {
+            try {
+                hostActivity.dispatchGenericMotionEvent(event);
+            } catch (Throwable ignored) {
+            }
+            return true;
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    /** GammaOS (its own system properties are set), e.g. on the Retroid Pocket Duo Lite. */
+    static boolean isGammaOs() {
+        try {
+            Class<?> properties = Class.forName("android.os.SystemProperties");
+            Object value = properties.getMethod("get", String.class).invoke(null, "ro.gammaos.device");
+            if (value instanceof String && !((String) value).trim().isEmpty()) return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            // (its system services' own start-up file, readable by any app)
+            if (new java.io.File("/system/etc/init/gammaos-nano.rc").exists()) return true;
+        } catch (Throwable ignored) {
+        }
+        String build = (android.os.Build.DISPLAY + " " + android.os.Build.FINGERPRINT)
+                .toLowerCase(java.util.Locale.ROOT);
+        return build.contains("gammaos");
+    }
+
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         final int deckBackground = Color.rgb(7, 10, 16);
 
-        boolean thor = AynThorDisplayCompat.isAynThorDevice(getContext());
+        // GammaOS hides an app's bottom-screen windows that can take focus ("presentations of
+        // uid ... hidden" within half a second, for Java and the engines alike), so there the
+        // deck stays non-focusable, as on the Thor. (GammaOS's Dual Focus moving the controller
+        // to a touched bottom screen is then GammaOS's own setting to turn off.)
+        boolean thor = gammaOs || AynThorDisplayCompat.isAynThorDevice(getContext());
+        android.util.Log.i("DroidBridgeDualDeck", "Bottom screen deck: GammaOS=" + gammaOs
+                + " Thor=" + thor + " host=" + (hostActivity == null ? "none"
+                : hostActivity.getClass().getSimpleName()));
         Window window = getWindow();
         if (window != null) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

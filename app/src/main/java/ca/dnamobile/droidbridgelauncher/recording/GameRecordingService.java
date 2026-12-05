@@ -314,6 +314,27 @@ public final class GameRecordingService extends Service {
                             fileName);
                 }
             }
+
+            // Optional (Recording Settings): also save both screens stacked in one MP4. Runs after
+            // STATE_STOPPED so the game process finalizes its second-screen MP4 first; the service
+            // stays in the foreground (and "finalizing") until this is done.
+            if (saved && active != null) {
+                try {
+                    String combinedName = DualScreenVideoCombiner.combineIfRequested(
+                            getApplicationContext(), active, this::updateNotification);
+                    if (combinedName != null) {
+                        sendState(STATE_STOPPED,
+                                "Both screens combined into " + combinedName + ".",
+                                combinedName);
+                    } else if (DualScreenVideoCombiner.lastAttemptFailed) {
+                        sendState(STATE_STOPPED,
+                                "Could not combine the two screens; both separate videos are saved.",
+                                fileName);
+                    }
+                } catch (Throwable throwable) {
+                    Logging.e(TAG, "Combined dual-screen video failed", throwable);
+                }
+            }
         } finally {
             finalizing = false;
             RecordingProcessState.clear(getApplicationContext());

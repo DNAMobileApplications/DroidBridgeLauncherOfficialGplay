@@ -4497,6 +4497,11 @@ public class GameActivity extends AppCompatActivity {
         setEarlyEnv("DROIDBRIDGE_SDL3_NEOFORGE_EARLY_CONTEXT_HANDOFF",
                 isNeoForge263OrNewerLaunch() ? "1" : "");
 
+        if (cleanroomOwnedSdl3 && DroidBridgeMesaSupport.isVulkanZinkOrLegacyAlias(renderer)) {
+            configureCleanroomZinkSdl3EglFacade(renderer, graphicsApi);
+            return;
+        }
+
         String identity = rendererIdentity(renderer).toLowerCase(Locale.ROOT);
         final String rendererKind;
         final String[] fallbackNames;
@@ -4615,6 +4620,60 @@ public class GameActivity extends AppCompatActivity {
         System.err.println("DroidBridgeSDL3EGLSetup: prepared kind=" + rendererKind
                 + " provider=" + eglProviderPath
                 + " glLibrary=" + glWrapperPath);
+    }
+
+    /**
+     * Cleanroom 0.7+ (lwjgly) with Vulkan Zink / Turnip.
+     *
+     * Cleanroom asks SDL3 for its OpenGL context and SDL3 on Android can only do
+     * that through EGL, but DroidBridge's Zink route renders through OSMesa,
+     * which has no EGL and locks the Android window as a CPU producer. Without a
+     * provider SDL created no context and the legacy LWJGL facade had nothing to
+     * borrow, so Cleanroom crashed right after libOSMesa loaded.
+     *
+     * Hand SDL the OSMesa-backed EGL facade instead. It never creates a real
+     * EGLSurface on the window and forwards context creation, make-current,
+     * presentation, swap interval and GL proc lookup to the same OSMesa/Zink
+     * bridge Forge uses. Minecraft 26.x (non-Cleanroom) Zink routing is unchanged.
+     */
+    private void configureCleanroomZinkSdl3EglFacade(
+            @NonNull RendererInterface renderer,
+            @NonNull String graphicsApi
+    ) {
+        File facade = new File(PathManager.DIR_NATIVE_LIB, "libdroidbridge_sdl3_zink_egl.so");
+        if (!facade.isFile()) {
+            DroidBridgeSDL3Bootstrap.clearOpenGlCompatibility();
+            Logging.e("GameActivity", "Cleanroom Zink EGL facade is missing: "
+                    + facade.getAbsolutePath()
+                    + "; rebuild the native droidbridge_sdl3_zink_egl module");
+            return;
+        }
+
+        String facadePath = facade.getAbsolutePath();
+        setEarlyEnv("SDL_VIDEO_FORCE_EGL", "1");
+        setEarlyEnv("SDL_EGL_LIBRARY", facadePath);
+        setEarlyEnv("SDL_OPENGL_LIBRARY", facadePath);
+        setEarlyEnv("SDL_VIDEO_EGL_DRIVER", facadePath);
+        setEarlyEnv("SDL_VIDEO_GL_DRIVER", facadePath);
+        setEarlyEnv("SDL_VIDEO_EGL_ALLOW_GETDISPLAY_FALLBACK", "1");
+        setEarlyEnv("DROIDBRIDGE_SDL3_WRAPPED_OPENGL", "1");
+        setEarlyEnv("DROIDBRIDGE_SDL3_OPENGL_LIBRARY", facadePath);
+        setEarlyEnv("DROIDBRIDGE_SDL3_OPENGL_KIND", "zink");
+        // Zink implements real persistent buffer mapping; do not hide it.
+        setEarlyEnv("DROIDBRIDGE_SDL3_DISABLE_PERSISTENT_MAPPING", "0");
+
+        DroidBridgeSDL3Bootstrap.configureCleanroomOwnedOpenGlCompatibility(
+                facadePath,
+                facadePath,
+                "zink"
+        );
+
+        Logging.i("GameActivity", "SDL3 Cleanroom Zink EGL facade prepared renderer="
+                + renderer.getRendererName()
+                + " provider=" + facadePath
+                + " graphicsApi=" + graphicsApi);
+        System.err.println("DroidBridgeSDL3EGLSetup: prepared kind=zink provider=" + facadePath
+                + " glLibrary=" + facadePath + " (Cleanroom OSMesa/Zink facade)");
     }
 
     @Nullable
@@ -5901,7 +5960,8 @@ public class GameActivity extends AppCompatActivity {
         touchControlsOverlay.loadSelectedLayout();
         touchControlsOverlay.applyVirtualMouseLaunchSessionState();
         touchControlsOverlay.setControlsVisible(ControlsPreferences.isTouchControlsEnabled(this)
-                && (dualScreenController == null || !dualScreenController.ownsTouchControls()));
+                && (dualScreenController == null || !dualScreenController.ownsTouchControls()
+                    || dualScreenController.shouldHostTopTouchControlsInActivity()));
         touchControlsOverlay.setAlpha(1f);
         touchControlsOverlay.bringToFront();
         if (binding != null && binding.layoutLogOverlay.getVisibility() == View.VISIBLE) {
@@ -6998,7 +7058,8 @@ public class GameActivity extends AppCompatActivity {
         // the player's actual controls therefore remain fully visible and fully interactive.
         if (touchControlsOverlay != null) {
             touchControlsOverlay.setControlsVisible(ControlsPreferences.isTouchControlsEnabled(this)
-                    && (dualScreenController == null || !dualScreenController.ownsTouchControls()));
+                    && (dualScreenController == null || !dualScreenController.ownsTouchControls()
+                    || dualScreenController.shouldHostTopTouchControlsInActivity()));
             touchControlsOverlay.setAlpha(1f);
             touchControlsOverlay.bringToFront();
         }
@@ -7078,7 +7139,10 @@ public class GameActivity extends AppCompatActivity {
     private void openInGameButtonOverlay() {
         if (binding == null || exiting) return;
 
+        // The settings buttons (the game's cog, the second screen's) open and close the menu:
+        // pressed again while it is open, they close it rather than stacking another one.
         if (inGameControlsDialog != null && inGameControlsDialog.isShowing()) {
+            dismissDialog(inGameControlsDialog);
             configureWindow();
             return;
         }
@@ -7339,6 +7403,18 @@ public class GameActivity extends AppCompatActivity {
                     }
             ));
 
+            root.addView(buildInGameDialogAction(
+                    "Settings menu screen: " + ca.dnamobile.droidbridgelauncher.dualscreen
+                            .DualScreenMenuPlacement.label(LauncherPreferences.getDualScreenMenuDisplay(this)),
+                    "Choose whether this menu opens on the internal or the external display.",
+                    false,
+                    () -> {
+                        dismissDialog(dialogRef[0]);
+                        ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement
+                                .showChoice(this, null);
+                    }
+            ));
+
             boolean dualScreenShowing = dualScreenController != null && dualScreenController.isShowing();
             root.addView(buildInGameDialogAction(
                     dualScreenShowing ? "Return game to this screen" : "Use external game screen",
@@ -7425,9 +7501,17 @@ public class GameActivity extends AppCompatActivity {
                 }
         ));
 
-        AlertDialog dialog = LauncherDialogStyle.builder(this)
+        // Dual screen: open on the display chosen in Launcher Settings (default: as before).
+        View menuHost = ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement.chooseHost(
+                this,
+                binding.getRoot(),
+                dualScreenController != null ? dualScreenController.getMenuHostViews() : null);
+        AlertDialog dialog = LauncherDialogStyle.builder(
+                        ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement
+                                .contextFor(menuHost, this))
                 .setView(scrollView)
                 .create();
+        ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenMenuPlacement.attach(dialog, menuHost);
         dialogRef[0] = dialog;
         inGameControlsDialog = dialog;
         dialog.setOnDismissListener(d -> {
@@ -10378,6 +10462,8 @@ public class GameActivity extends AppCompatActivity {
                 "GameActivity.dispatchGenericMotionEvent",
                 event
         );
+        // Two-screen crafting menu: the right stick scrolls its grid (observed only, not consumed).
+        ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenCraftMenuView.observeControllerMotion(event);
 
         // Minecraft 26.3+ uses SDL for physical mouse input. Joystick motion is
         // routed here only when Controlify owns SDL controller input; otherwise
@@ -10962,6 +11048,10 @@ public class GameActivity extends AppCompatActivity {
                 "GameActivity.dispatchKeyEvent.beforeRouting",
                 event
         );
+        // Two-screen crafting menu: L1/R1 switch its group tabs while it is open.
+        if (ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenCraftMenuView.handleControllerKey(event)) {
+            return true;
+        }
         if (handleMediaVolumeKey(event)) {
             return true;
         }

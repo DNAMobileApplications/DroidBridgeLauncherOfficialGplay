@@ -842,6 +842,7 @@ static void droidbridgeObserveGlSwap(
         int64_t swapStartNs,
         int64_t swapEndNs);
 static bool env_enabled(const char* value);
+static void droidbridgePerfRecordFrame(int64_t presentEntryNs, int64_t swapDurationNs);
 void load_vulkan(void);
 
 EXTERNAL_API void droidbridgeTerminate(void) {
@@ -1674,6 +1675,132 @@ EXTERNAL_API int droidbridgeInit(void) {
     return 1;
 }
 
+/*
+ * Cleanroom 0.7+ (lwjgly) + Vulkan Zink / Turnip.
+ *
+ * On Forge the GLFW facade creates the OSMesa/Zink context itself. Cleanroom
+ * instead asks SDL3 for the context, and SDL on Android only creates contexts
+ * through EGL, which the OSMesa route does not have. Before this backend existed
+ * SDL produced no context, droidbridgeCreateContext() found no SDL context to
+ * borrow, and the game crashed right after libOSMesa loaded.
+ *
+ * libdroidbridge_sdl3_zink_egl.so (sdl3_zink_egl_facade.c) is selected as SDL's
+ * EGL library for this route. It never creates a real EGLSurface on the Android
+ * window (OSMesa locks that window as its CPU producer), and forwards context
+ * creation, make-current, swap, swap interval and GL proc lookup to the
+ * functions below, which drive the same OSMesa bridge table Forge uses. Once SDL
+ * holds that context, the existing Cleanroom "adopt live SDL GL context" path in
+ * droidbridgeInit/CreateContext/MakeCurrent/SwapBuffers works unchanged.
+ */
+static int g_cleanroomZinkInitState = 0; /* 0 = not yet, 1 = ready, -1 = failed */
+
+static int droidbridgeCleanroomZinkEnsureInit(const char* reason) {
+    if (g_cleanroomZinkInitState != 0) return g_cleanroomZinkInitState > 0;
+    /* droidbridgeInit()'s legacy fallback may already have installed the OSMesa
+     * table (it runs when the GLFW facade initializes before SDL creates its
+     * context). Never load OSMesa/Turnip a second time. */
+    if (droidbridge_environ != NULL
+            && droidbridge_environ->config_renderer == RENDERER_VK_ZINK
+            && br_init_context != NULL && OSMesaCreateContext_p != NULL) {
+        g_cleanroomZinkInitState = 1;
+        printf("DroidBridgeCleanroomZink: reusing OSMesa/Zink bridge initialized by droidbridgeInit reason=%s\n",
+               reason != NULL ? reason : "unknown");
+        fflush(stdout);
+        return 1;
+    }
+    if (droidbridge_environ == NULL || droidbridge_environ->droidbridgeWindow == NULL) {
+        printf("DroidBridgeCleanroomZink: OSMesa/Zink init deferred; no Android window yet reason=%s\n",
+               reason != NULL ? reason : "unknown");
+        fflush(stdout);
+        return 0; /* Do not latch: the window can still be published. */
+    }
+
+    ANativeWindow_acquire(droidbridge_environ->droidbridgeWindow);
+    droidbridge_environ->savedWidth = ANativeWindow_getWidth(droidbridge_environ->droidbridgeWindow);
+    droidbridge_environ->savedHeight = ANativeWindow_getHeight(droidbridge_environ->droidbridgeWindow);
+    ANativeWindow_setBuffersGeometry(
+            droidbridge_environ->droidbridgeWindow,
+            droidbridge_environ->savedWidth,
+            droidbridge_environ->savedHeight,
+            AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM);
+    droidbridgeInitOpenGL();
+
+    const bool ready = droidbridge_environ->config_renderer == RENDERER_VK_ZINK
+            && br_init_context != NULL
+            && br_make_current != NULL
+            && br_swap_buffers != NULL
+            && br_get_current != NULL;
+    g_cleanroomZinkInitState = ready ? 1 : -1;
+    printf("DroidBridgeCleanroomZink: OSMesa/Zink bridge %s for SDL3 reason=%s renderer=%d window=%dx%d createContext=%p\n",
+           ready ? "ready" : "FAILED",
+           reason != NULL ? reason : "unknown",
+           droidbridge_environ->config_renderer,
+           droidbridge_environ->savedWidth,
+           droidbridge_environ->savedHeight,
+           (void*) br_init_context);
+    fflush(stdout);
+    return ready ? 1 : 0;
+}
+
+__attribute__((visibility("default"), used))
+void* droidbridge_cleanroom_zink_create_context(void* share) {
+    if (!droidbridgeCleanroomZinkEnsureInit("SDL eglCreateContext")) return NULL;
+    basic_render_window_t* context = br_init_context((basic_render_window_t*) share);
+    printf("DroidBridgeCleanroomZink: SDL context created context=%p share=%p\n",
+           (void*) context, share);
+    fflush(stdout);
+    return context;
+}
+
+__attribute__((visibility("default"), used))
+int droidbridge_cleanroom_zink_make_current(void* context) {
+    /* OSMesa cannot unbind a context (osm_make_current(NULL) would also leave
+     * the bridge without a current bundle for the next swap). SDL's release
+     * calls only change its own bookkeeping; the single game context stays. */
+    if (context == NULL) return 1;
+    if (g_cleanroomZinkInitState <= 0 || br_make_current == NULL) return 0;
+    br_make_current((basic_render_window_t*) context);
+    return 1;
+}
+
+__attribute__((visibility("default"), used))
+int droidbridge_cleanroom_zink_swap_buffers(void) {
+    if (g_cleanroomZinkInitState <= 0 || br_swap_buffers == NULL
+            || br_get_current == NULL || br_get_current() == NULL) {
+        return 0;
+    }
+    br_swap_buffers();
+    return 1;
+}
+
+__attribute__((visibility("default"), used))
+int droidbridge_cleanroom_zink_swap_interval(int interval) {
+    /* Logical VSync state is already recorded by droidbridgeSwapInterval();
+     * this only forwards the interval to the OSMesa window producer. */
+    if (g_cleanroomZinkInitState > 0 && br_swap_interval != NULL) {
+        br_swap_interval(interval > 0 ? 1 : 0);
+    }
+    return 1;
+}
+
+__attribute__((visibility("default"), used))
+void* droidbridge_cleanroom_zink_get_proc_address(const char* name) {
+    if (name == NULL || name[0] == '\0') return NULL;
+    if (OSMesaGetProcAddress_p == NULL
+            && !droidbridgeCleanroomZinkEnsureInit("SDL eglGetProcAddress")) {
+        return NULL;
+    }
+    return OSMesaGetProcAddress_p != NULL ? OSMesaGetProcAddress_p(name) : NULL;
+}
+
+__attribute__((visibility("default"), used))
+int droidbridge_cleanroom_zink_window_size(int* width, int* height) {
+    if (droidbridge_environ == NULL || droidbridge_environ->droidbridgeWindow == NULL) return 0;
+    if (width != NULL) *width = ANativeWindow_getWidth(droidbridge_environ->droidbridgeWindow);
+    if (height != NULL) *height = ANativeWindow_getHeight(droidbridge_environ->droidbridgeWindow);
+    return 1;
+}
+
 EXTERNAL_API void droidbridgeSetWindowHint(int hint, int value) {
     if (hint != GLFW_CLIENT_API) {
         return;
@@ -1890,7 +2017,17 @@ EXTERNAL_API void droidbridgeSwapBuffers(void) {
                    cleanroom_probe_id);
             fflush(stdout);
         }
+        /*
+         * Time the SDL-owned swap exactly like the NativeGLFW/GL4ES/Zink paths.
+         * Without this the adaptive VSync observer never ran for Cleanroom, so
+         * the default TextureView surface (whose producer never blocks on the
+         * swap interval) rendered uncapped at 300-500 FPS with VSync on.
+         */
+        const int64_t cleanroomSwapStartNs = droidbridgeMonotonicNs();
         int cleanroom_swap_result = droidbridge_sdl3_swap_existing_gl_window();
+        const int64_t cleanroomSwapEndNs = droidbridgeMonotonicNs();
+        droidbridgeObserveGlSwap(presentEntryNs, cleanroomSwapStartNs, cleanroomSwapEndNs);
+        droidbridgePerfRecordFrame(presentEntryNs, cleanroomSwapEndNs - cleanroomSwapStartNs);
         if (cleanroom_probe) {
             printf("DroidBridgeCleanroomProbe: SWAP_RETURN id=%" PRIu64 " result=%d\n",
                    cleanroom_probe_id, cleanroom_swap_result);
@@ -1919,6 +2056,7 @@ EXTERNAL_API void droidbridgeSwapBuffers(void) {
                 swap_buffers();
                 const int64_t swapEndNs = droidbridgeMonotonicNs();
                 droidbridgeObserveGlSwap(presentEntryNs, swapStartNs, swapEndNs);
+                droidbridgePerfRecordFrame(presentEntryNs, swapEndNs - swapStartNs);
             } else {
                 const char* error = dlerror();
                 printf("DroidBridgeNativeGLFW: missing droidbridge_native_glfw_swap_buffers error=%s\n", error ? error : "unknown");
@@ -1937,10 +2075,13 @@ EXTERNAL_API void droidbridgeSwapBuffers(void) {
         br_swap_buffers();
         const int64_t swapEndNs = droidbridgeMonotonicNs();
         droidbridgeObserveGlSwap(presentEntryNs, swapStartNs, swapEndNs);
+        droidbridgePerfRecordFrame(presentEntryNs, swapEndNs - swapStartNs);
     }
 
     if (droidbridge_environ->config_renderer == RENDERER_VIRGL) {
+        const int64_t swapStartNs = droidbridgeMonotonicNs();
         virglSwapBuffers();
+        droidbridgePerfRecordFrame(presentEntryNs, droidbridgeMonotonicNs() - swapStartNs);
     }
 }
 
@@ -2115,6 +2256,16 @@ static int g_glAdaptivePacingLogged = 0;
 static int g_glBlockingSwapObserved = 0;
 static int g_glBlockingSwapStreak = 0;
 static volatile int g_framePaceTargetFpsOverride = 0;
+/* Java frame cap (Minecraft's Max Framerate) handed to the native pacer by
+ * org.lwjgl.opengl.Sync while VSync is on, so LWJGL 2's sleep limiter and this
+ * pacer never run at the same time (two independent limiters at the same rate
+ * drift against each other and drop whole frames: 54 FPS at a 60 cap, 70-80 at
+ * 120). The cap expires a few frames after Sync stops reporting it, which is
+ * what happens when Max Framerate is set to Unlimited. */
+static volatile int g_javaFrameCapFps = 0;
+static volatile int g_javaFrameCapFramesLeft = 0;
+static int g_javaFrameCapLoggedFps = -1;
+static int g_javaFrameCapLoggedHandoff = 0;
 static volatile int g_vulkanStartupVsyncChecked = 0;
 /* Set only after the LWJGL Vulkan present path is actually observed. The
  * launch-time System Vulkan preference is not proof that Minecraft selected
@@ -2156,6 +2307,11 @@ static bool droidbridgeFramePacingEnvEnabled(void) {
      * the swap really waits for vsync, the observer sees that and stays
      * disarmed, so the two limiters never stack. */
     if (droidbridgeDirectFreedrenoPresentation()) return g_glSwapIntervalEnabled != 0;
+    /* Cleanroom/lwjgly owns the SDL GL context and Minecraft's live VSync reaches
+     * droidbridgeSwapInterval() directly. Use the same rule as direct Freedreno:
+     * allowed while VSync is on, engaged only after the observer proves the swap
+     * does not block (TextureView), disarmed again on a blocking SurfaceView. */
+    if (db_cleanroom_owns_sdl3()) return g_glSwapIntervalEnabled != 0;
     const char* value = getenv("DROIDBRIDGE_VSYNC_FRAME_PACING");
     return env_enabled(value);
 }
@@ -2206,7 +2362,7 @@ static void droidbridgeSetVulkanPresentationPaused(int paused, const char* reaso
     }
 }
 
-static int droidbridgeFramePacingTargetFps(void) {
+static int droidbridgeDisplayTargetFps(void) {
     int liveOverride = __atomic_load_n(&g_framePaceTargetFpsOverride, __ATOMIC_RELAXED);
     if (liveOverride >= 30 && liveOverride <= 360) {
         return liveOverride;
@@ -2221,6 +2377,18 @@ static int droidbridgeFramePacingTargetFps(void) {
         }
     }
     return 60;
+}
+
+/* Pacing target = display refresh, lowered to Minecraft's Max Framerate when a
+ * live Java frame cap is below it. */
+static int droidbridgeFramePacingTargetFps(void) {
+    const int displayFps = droidbridgeDisplayTargetFps();
+    const int cap = __atomic_load_n(&g_javaFrameCapFps, __ATOMIC_RELAXED);
+    if (cap >= 10 && cap < displayFps
+            && __atomic_load_n(&g_javaFrameCapFramesLeft, __ATOMIC_RELAXED) > 0) {
+        return cap;
+    }
+    return displayFps;
 }
 
 static int64_t droidbridgeMonotonicNs(void) {
@@ -2240,6 +2408,22 @@ static void droidbridgeSleepNs(int64_t ns) {
 }
 
 static void droidbridgeFramePaceIfNeeded(const char* reason, bool vulkanFrame) {
+    /* Age the Java frame cap once per presented frame; Sync renews it every
+     * frame while Max Framerate is below Unlimited. */
+    {
+        const int framesLeft = __atomic_load_n(&g_javaFrameCapFramesLeft, __ATOMIC_RELAXED);
+        if (framesLeft > 0) {
+            __atomic_store_n(&g_javaFrameCapFramesLeft, framesLeft - 1, __ATOMIC_RELAXED);
+            if (framesLeft == 1 && g_javaFrameCapLoggedFps != 0) {
+                g_javaFrameCapLoggedFps = 0;
+                g_framePaceLastNs = 0;
+                g_framePaceCounter = 0;
+                printf("DroidBridgeFrameCap: Minecraft frame cap released; pacing at display rate targetFps=%d\n",
+                       droidbridgeDisplayTargetFps());
+                fflush(stdout);
+            }
+        }
+    }
     bool pacingRequested = droidbridgeFramePacingEnvEnabled();
 
     /*
@@ -2409,6 +2593,52 @@ static void droidbridgeObserveGlSwap(
     }
 }
 
+/*
+ * Called once per frame from org.lwjgl.opengl.Sync.sync(fps) through
+ * libdroidbridge_openjdk_hooks. Returns 1 when VSync is on and DroidBridge will
+ * enforce the cap itself, so Sync must skip LWJGL 2's sleep limiter; returns 0
+ * to keep the Java limiter (VSync off, or a cap below the refresh rate that the
+ * pacer cannot enforce because the driver's swap is the pacing clock).
+ */
+__attribute__((visibility("default"), used))
+int droidbridge_offer_java_frame_cap(int requestedFps) {
+    int handoff = 0;
+    int cap = 0;
+    if (requestedFps > 0
+            && droidbridgeFramePacingEnvEnabled()
+            && g_glSwapIntervalEnabled) {
+        const int displayFps = droidbridgeDisplayTargetFps();
+        if (requestedFps >= displayFps) {
+            /* VSync already limits to the refresh rate; the Java limiter would
+             * only fight it. */
+            handoff = 1;
+        } else if (__atomic_load_n(&g_glAdaptivePacingArmed, __ATOMIC_ACQUIRE) != 0) {
+            handoff = 1;
+            cap = requestedFps < 10 ? 10 : requestedFps;
+        }
+    }
+
+    const int previousCap = __atomic_exchange_n(&g_javaFrameCapFps, cap, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_javaFrameCapFramesLeft, cap > 0 ? 3 : 0, __ATOMIC_RELAXED);
+    if (previousCap != cap) {
+        g_framePaceLastNs = 0;
+        g_framePaceCounter = 0;
+    }
+    if (cap != g_javaFrameCapLoggedFps || handoff != g_javaFrameCapLoggedHandoff) {
+        g_javaFrameCapLoggedFps = cap;
+        g_javaFrameCapLoggedHandoff = handoff;
+        printf("DroidBridgeFrameCap: maxFps=%d vsync=%d pacerArmed=%d -> %s targetFps=%d\n",
+               requestedFps,
+               (droidbridgeFramePacingEnvEnabled() && g_glSwapIntervalEnabled) ? 1 : 0,
+               __atomic_load_n(&g_glAdaptivePacingArmed, __ATOMIC_ACQUIRE) != 0 ? 1 : 0,
+               handoff ? (cap > 0 ? "native pacer enforces cap" : "VSync limits, Java limiter skipped")
+                       : "Java Sync limiter",
+               droidbridgeFramePacingTargetFps());
+        fflush(stdout);
+    }
+    return handoff;
+}
+
 void calculateFPS(void) {
     frameCount++;
     time_t currentTime = time(NULL);
@@ -2418,6 +2648,146 @@ void calculateFPS(void) {
         fps = frameCount;
         frameCount = 0;
     }
+}
+
+/*
+ * DroidBridgePerf: periodic frame-time summary written to latestlog (opt-in).
+ *
+ * One line every DROIDBRIDGE_PERF_LOG_SECONDS (default 10, clamp 2..120). Frame
+ * times are the interval between consecutive presents measured on the render
+ * thread, so they include game logic, rendering, the swap and any pacing sleep.
+ * Enabled only when DROIDBRIDGE_PERF_LOG is truthy (Launcher Settings toggle); when off the per-frame cost is one cached int compare. Only one short printf per window, so
+ * it does not reintroduce the per-second flush spikes noted in the frame pacer.
+ */
+#define DROIDBRIDGE_PERF_MAX_SAMPLES 8192
+#define DROIDBRIDGE_PERF_STALL_NS 2000000000LL
+static int g_perfState = -1;                 /* -1 unknown, 0 off, 1 on */
+static int64_t g_perfWindowNs = 10000000000LL;
+static int64_t g_perfWindowStartNs = 0;
+static int64_t g_perfLastPresentNs = 0;
+static uint32_t g_perfFrameUs[DROIDBRIDGE_PERF_MAX_SAMPLES];
+static int g_perfSampleCount = 0;
+static uint64_t g_perfFrames = 0;
+static int64_t g_perfFrameSumNs = 0;
+static int64_t g_perfFrameMaxNs = 0;
+static int64_t g_perfSwapSumNs = 0;
+static int64_t g_perfSwapMaxNs = 0;
+static uint64_t g_perfSwapSamples = 0;
+static uint32_t g_perfOver17 = 0;
+static uint32_t g_perfOver33 = 0;
+static uint32_t g_perfOver50 = 0;
+static uint32_t g_perfOver100 = 0;
+static uint32_t g_perfStalls = 0;
+static uint64_t g_perfWindowIndex = 0;
+
+static int droidbridgePerfCompareU32(const void* a, const void* b) {
+    const uint32_t x = *(const uint32_t*) a;
+    const uint32_t y = *(const uint32_t*) b;
+    return (x > y) - (x < y);
+}
+
+static void droidbridgePerfResetWindow(int64_t nowNs) {
+    g_perfWindowStartNs = nowNs;
+    g_perfSampleCount = 0;
+    g_perfFrames = 0;
+    g_perfFrameSumNs = 0;
+    g_perfFrameMaxNs = 0;
+    g_perfSwapSumNs = 0;
+    g_perfSwapMaxNs = 0;
+    g_perfSwapSamples = 0;
+    g_perfOver17 = g_perfOver33 = g_perfOver50 = g_perfOver100 = 0;
+    g_perfStalls = 0;
+}
+
+static void droidbridgePerfRecordFrame(int64_t presentEntryNs, int64_t swapDurationNs) {
+    if (g_perfState < 0) {
+        const char* value = getenv("DROIDBRIDGE_PERF_LOG");
+        /* Opt-in: only "1"/"true"/... enables it (Launcher Settings > Performance Logger). */
+        g_perfState = env_enabled(value) ? 1 : 0;
+        const char* seconds = getenv("DROIDBRIDGE_PERF_LOG_SECONDS");
+        if (seconds != NULL && seconds[0] != '\0') {
+            char* end = NULL;
+            long parsed = strtol(seconds, &end, 10);
+            if (end != seconds && parsed >= 2 && parsed <= 120) {
+                g_perfWindowNs = (int64_t) parsed * 1000000000LL;
+            }
+        }
+    }
+    if (g_perfState == 0 || presentEntryNs <= 0) return;
+
+    if (g_perfWindowStartNs == 0) {
+        droidbridgePerfResetWindow(presentEntryNs);
+        g_perfLastPresentNs = presentEntryNs;
+        return;
+    }
+
+    const int64_t frameNs = presentEntryNs - g_perfLastPresentNs;
+    g_perfLastPresentNs = presentEntryNs;
+    if (frameNs <= 0) return;
+
+    if (frameNs >= DROIDBRIDGE_PERF_STALL_NS) {
+        /* Pause menu, app switch, world load: count it, keep it out of the stats. */
+        g_perfStalls++;
+    } else {
+        g_perfFrames++;
+        g_perfFrameSumNs += frameNs;
+        if (frameNs > g_perfFrameMaxNs) g_perfFrameMaxNs = frameNs;
+        if (frameNs > 16700000LL) g_perfOver17++;
+        if (frameNs > 33300000LL) g_perfOver33++;
+        if (frameNs > 50000000LL) g_perfOver50++;
+        if (frameNs > 100000000LL) g_perfOver100++;
+        if (g_perfSampleCount < DROIDBRIDGE_PERF_MAX_SAMPLES) {
+            g_perfFrameUs[g_perfSampleCount++] = (uint32_t) (frameNs / 1000LL);
+        }
+        if (swapDurationNs >= 0) {
+            g_perfSwapSumNs += swapDurationNs;
+            if (swapDurationNs > g_perfSwapMaxNs) g_perfSwapMaxNs = swapDurationNs;
+            g_perfSwapSamples++;
+        }
+    }
+
+    const int64_t elapsedNs = presentEntryNs - g_perfWindowStartNs;
+    if (elapsedNs < g_perfWindowNs) return;
+
+    if (g_perfFrames > 0 && g_perfSampleCount > 0) {
+        qsort(g_perfFrameUs, (size_t) g_perfSampleCount, sizeof(uint32_t), droidbridgePerfCompareU32);
+        const int p50Index = g_perfSampleCount / 2;
+        int p99Index = (g_perfSampleCount * 99) / 100;
+        if (p99Index >= g_perfSampleCount) p99Index = g_perfSampleCount - 1;
+        const double p50Ms = g_perfFrameUs[p50Index] / 1000.0;
+        const double p99Ms = g_perfFrameUs[p99Index] / 1000.0;
+        const double avgMs = (double) g_perfFrameSumNs / (double) g_perfFrames / 1000000.0;
+        const double fpsAvg = (double) g_perfFrames * 1000000000.0 / (double) g_perfFrameSumNs;
+        const double low1Fps = p99Ms > 0.0 ? 1000.0 / p99Ms : 0.0;
+        const double swapAvgMs = g_perfSwapSamples > 0
+                ? (double) g_perfSwapSumNs / (double) g_perfSwapSamples / 1000000.0 : -1.0;
+        g_perfWindowIndex++;
+        printf("DroidBridgePerf: window=%" PRIu64 " secs=%.1f frames=%" PRIu64
+               " fps=%.1f low1%%=%.1f frameMs avg=%.2f p50=%.2f p99=%.2f max=%.2f"
+               " over16.7ms=%u over33ms=%u over50ms=%u over100ms=%u stalls=%u"
+               " swapMs avg=%.2f max=%.2f vsync=%d pacer=%d targetFps=%d\n",
+               g_perfWindowIndex,
+               (double) elapsedNs / 1000000000.0,
+               g_perfFrames,
+               fpsAvg,
+               low1Fps,
+               avgMs,
+               p50Ms,
+               p99Ms,
+               (double) g_perfFrameMaxNs / 1000000.0,
+               g_perfOver17,
+               g_perfOver33,
+               g_perfOver50,
+               g_perfOver100,
+               g_perfStalls,
+               swapAvgMs,
+               (double) g_perfSwapMaxNs / 1000000.0,
+               g_glSwapIntervalEnabled,
+               __atomic_load_n(&g_glAdaptivePacingArmed, __ATOMIC_ACQUIRE),
+               droidbridgeFramePacingTargetFps());
+        fflush(stdout);
+    }
+    droidbridgePerfResetWindow(presentEntryNs);
 }
 
 void setNativeWindowSwapInterval(struct ANativeWindow* nativeWindow, int swapInterval);

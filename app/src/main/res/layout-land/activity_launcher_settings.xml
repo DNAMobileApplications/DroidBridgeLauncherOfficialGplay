@@ -391,6 +391,21 @@
                             android:text="@string/settings_force_high_refresh_rate_summary"
                             android:textAppearance="@style/TextAppearance.Material3.BodySmall" />
 
+                        <com.google.android.material.switchmaterial.SwitchMaterial
+                            android:id="@+id/switchPerformanceLogger"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="@string/settings_performance_logger_title" />
+
+                        <TextView
+                            android:id="@+id/textPerformanceLoggerSummary"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/settings_performance_logger_summary"
+                            android:textAppearance="@style/TextAppearance.Material3.BodySmall" />
+
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"

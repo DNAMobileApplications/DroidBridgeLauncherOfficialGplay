@@ -43,6 +43,7 @@ import org.lwjgl.glfw.CallbackBridge;
 
 import java.io.File;
 
+import ca.dnamobile.droidbridgelauncher.dualscreen.EngineDualScreen;
 import ca.dnamobile.droidbridgelauncher.engine.EngineWindowLayout;
 import ca.dnamobile.droidbridgelauncher.engine.horizon.HorizonControlsHost;
 import ca.dnamobile.droidbridgelauncher.engine.rustcraft.RustcraftEngineInput;
@@ -137,6 +138,8 @@ public class RustcraftActivity extends android.app.NativeActivity {
     private static final long CLOSE_TIMEOUT_MS = 12000L;
 
     private HorizonControlsHost controls;
+    /** The HUD on a second screen (DroidBridge's Dual Screen Support), or null. */
+    private EngineDualScreen dualScreen;
     /** quit() has run: the task is going and the process ends. */
     private volatile boolean quitting;
     /** Closing was asked of the engine (picture-in-picture closed). */
@@ -197,6 +200,11 @@ public class RustcraftActivity extends android.app.NativeActivity {
         setEnv(ENV_WORLD, extra(intent, EXTRA_QUICK_PLAY_WORLD));
         setEnv(ENV_RENDERER, extra(intent, EXTRA_RENDERER));
         setEnv(ENV_USERNAME, extra(intent, EXTRA_USERNAME));
+        // DroidBridge's game resolution: the window's box (EngineWindowLayout) and the render
+        // scale of it (the engine draws that share of the window's pixels)
+        EngineWindowLayout.readResolution(intent);
+        setEnv(EngineWindowLayout.ENV_RENDER_SCALE,
+                String.valueOf(EngineWindowLayout.renderScalePercent(this)));
         // A fresh latest.log each launch (the last one is kept as previous.log)
         File latestLog = new File(home, "latest.log");
         if (latestLog.isFile()) {
@@ -241,6 +249,10 @@ public class RustcraftActivity extends android.app.NativeActivity {
             controls.setFollowEngineWindow(true);
             controls.attach();
         }
+        // Dual Screen Support on and a second display: DroidBridge's dual-screen HUD deck (the
+        // Java engine's, with its layouts and touch controls) on it, fed by the engine
+        dualScreen = EngineDualScreen.attachIfEnabled(this, controls,
+                gameDir == null ? null : new File(gameDir));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             try {
                 registerReceiver(pictureInPictureCloseReceiver,
@@ -430,6 +442,7 @@ public class RustcraftActivity extends android.app.NativeActivity {
             controls.onResume();
             focusCaptureTarget();
         }
+        if (dualScreen != null) dualScreen.onResume();
     }
 
     @Override
@@ -493,6 +506,7 @@ public class RustcraftActivity extends android.app.NativeActivity {
     @Override
     protected void onPause() {
         if (controls != null) controls.onPause();
+        if (dualScreen != null) dualScreen.onPause();
         super.onPause();
     }
 
@@ -532,6 +546,10 @@ public class RustcraftActivity extends android.app.NativeActivity {
         if (controls != null) {
             controls.destroy();
             controls = null;
+        }
+        if (dualScreen != null) {
+            dualScreen.destroy();
+            dualScreen = null;
         }
         super.onDestroy();
         // The engine runs one game loop per process: an activity finished some other way

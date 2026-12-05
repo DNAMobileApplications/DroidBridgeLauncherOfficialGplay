@@ -1,3 +1,16 @@
+# =====================================================================
+# DroidBridge Launcher - .gitignore
+# Public repo: DNAMobileApplications/DroidBridgeLauncherOfficialGplay
+#
+# NOTE: .gitignore only stops NEW files from being added. Anything that
+# was already pushed stays tracked until you run:
+#   git rm -r --cached <path>
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# Build output / Gradle / CMake
+# ---------------------------------------------------------------------
 .gradle/
 **/.gradle/
 build/
@@ -9,12 +22,23 @@ build/
 out/
 **/out/
 captures/
+.kotlin/
 
+
+# ---------------------------------------------------------------------
+# IDE
+# ---------------------------------------------------------------------
 .idea/
 *.iml
 *.ipr
 *.iws
+.vscode/
 
+
+# ---------------------------------------------------------------------
+# Secrets, signing keys, API keys
+# (local.properties holds signing + CurseForge/Microsoft values)
+# ---------------------------------------------------------------------
 local.properties
 local.properties.*
 !local.properties.example
@@ -44,6 +68,10 @@ client_secret*.json
 api_keys.xml
 apikeys.xml
 
+
+# ---------------------------------------------------------------------
+# Packaged / compiled artifacts
+# ---------------------------------------------------------------------
 *.apk
 *.aab
 *.ap_
@@ -54,6 +82,10 @@ apikeys.xml
 mapping.txt
 output-metadata.json
 
+
+# ---------------------------------------------------------------------
+# Logs and crash dumps
+# ---------------------------------------------------------------------
 *.log
 logs/
 crash-reports/
@@ -61,6 +93,10 @@ crash-reports/
 hs_err_pid*
 replay_pid*
 
+
+# ---------------------------------------------------------------------
+# OS / editor junk
+# ---------------------------------------------------------------------
 .DS_Store
 Thumbs.db
 desktop.ini
@@ -68,12 +104,17 @@ desktop.ini
 *.swo
 *~
 
+
+# ---------------------------------------------------------------------
+# Archives and temp folders
+# ---------------------------------------------------------------------
 *.zip
 *.7z
 *.rar
 *.tar
 *.tar.gz
 *.tgz
+*.tar.xz
 
 .cache/
 .tmp/
@@ -81,19 +122,48 @@ tmp/
 temp/
 downloads/
 
+
+# ---------------------------------------------------------------------
+# Large binaries / bundled runtimes (not suitable for git)
+# ---------------------------------------------------------------------
 app/src/main/jniLibs/
-horizon-engine-dist/jniLibs/
-horizon-engine-dist/assets/
 app/src/main/jni/**/cache/
 app/src/main/jni/**/prebuilt/
 app/src/main/assets/components/
 app/libs/
 
+
+# =====================================================================
+# PRIVATE SOURCE - kept out of the public repo
+# =====================================================================
+
+# --- Rust engines: Horizon + Rustcraft (how DroidBridge runs Rust) ---
+app/src/main/java/ca/dnamobile/droidbridgelauncher/engine/
+app/src/main/java/dev/horizon/
+app/src/main/java/dev/rustcraft/
+horizon-engine-dist/
+rustcraft-engine-dist/
+horizon-mod-equivalents/
+build-horizon.bat
+build-droidbridge-mods.bat
+
+# --- Microsoft account login ---
 app/src/main/java/ca/dnamobile/droidbridgelauncher/fancymenu/
+
+# --- Game download / version + loader installers ---
 app/src/main/java/ca/dnamobile/droidbridgelauncher/network/
 app/src/main/java/ca/dnamobile/droidbridgelauncher/ui/version/
 app/src/main/java/ca/dnamobile/droidbridgelauncher/instance/InstanceVersionUpdater.java
 
-/IMPLEMENTATION_NOTES.md
+# --- WebDisplays mod support ---
 app/src/main/java/ca/dnamobile/droidbridgelauncher/webdisplays/
 app/src/main/java/ca/dnamobile/droidbridgelauncher/modcompat/WebDroidBrowserConflictMitigation.java
+
+# --- Anti-piracy / signature checks (uncomment to keep private) ---
+# app/src/main/java/ca/dnamobile/droidbridgelauncher/security/
+
+# --- Personal notes and internal docs ---
+/IMPLEMENTATION_NOTES.md
+/OPTIMIZATION_CHANGES.md
+/DroidBridge*work log*.md
+/docs/removed-private-methods.txt

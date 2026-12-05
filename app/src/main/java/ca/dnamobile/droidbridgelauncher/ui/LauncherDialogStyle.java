@@ -161,11 +161,26 @@ public final class LauncherDialogStyle {
             // Material's stock max dialog width can become unnecessarily narrow on
             // tablets/landscape handhelds. Use a responsive cap while keeping safe
             // side margins on phones so long profile names/options are not squished.
-            DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
-            int sideMargin = dp(activity, metrics.widthPixels > metrics.heightPixels ? 24 : 16);
-            int available = Math.max(dp(activity, 280), metrics.widthPixels - (sideMargin * 2));
-            int width = Math.min(available, dp(activity, 720));
+            // Sized for the display the dialog is actually on (its own context): a dual-screen
+            // menu opened on the second screen must fit that screen, not the game's.
+            Context sizing = dialog.getContext();
+            DisplayMetrics metrics = displayMetricsOf(sizing, window);
+            int sideMargin = dp(sizing, metrics.widthPixels > metrics.heightPixels ? 24 : 16);
+            int available = Math.max(Math.min(dp(sizing, 280), metrics.widthPixels),
+                    metrics.widthPixels - (sideMargin * 2));
+            final int width = Math.min(available, dp(sizing, 720));
             window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+
+            // Never taller than that screen either: the content scrolls instead of running
+            // off the bottom edge.
+            final int maxHeight = Math.max(dp(sizing, 160), metrics.heightPixels - (sideMargin * 2));
+            final android.view.View decor = window.getDecorView();
+            decor.post(() -> {
+                try {
+                    if (decor.getHeight() > maxHeight) window.setLayout(width, maxHeight);
+                } catch (Throwable ignored) {
+                }
+            });
         }
 
         // MaterialAlertDialogBuilder can inherit the game Activity's runtime theme
@@ -184,6 +199,16 @@ public final class LauncherDialogStyle {
         tintDialogButton(dialog, AlertDialog.BUTTON_POSITIVE);
         tintDialogButton(dialog, AlertDialog.BUTTON_NEGATIVE);
         tintDialogButton(dialog, AlertDialog.BUTTON_NEUTRAL);
+    }
+
+    /** The size of the display a dialog's window is on. */
+    @NonNull
+    private static DisplayMetrics displayMetricsOf(@NonNull Context context, @NonNull Window window) {
+        // The dialog's own context: the game activity's for ordinary dialogs (as before), the
+        // second screen's display context for a dual-screen menu opened there.
+        DisplayMetrics metrics = new DisplayMetrics();
+        metrics.setTo(context.getResources().getDisplayMetrics());
+        return metrics;
     }
 
     public static void tintDialogButton(@NonNull AlertDialog dialog, int whichButton) {

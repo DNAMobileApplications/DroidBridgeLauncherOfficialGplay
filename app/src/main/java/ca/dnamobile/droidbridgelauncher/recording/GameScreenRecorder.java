@@ -112,6 +112,7 @@ public final class GameScreenRecorder {
     private int audioTrack = -1;
     private long firstVideoPtsUs = Long.MIN_VALUE;
     private long firstAudioPtsUs = Long.MIN_VALUE;
+    private long firstVideoWriteUs = Long.MIN_VALUE;
     private long queuedAudioFrames;
     private long videoSampleCount;
     private long audioSampleCount;
@@ -251,6 +252,19 @@ public final class GameScreenRecorder {
     @Nullable
     public Uri getOutputUri() {
         return outputUri;
+    }
+
+    /** Used by DualScreenVideoCombiner to line this video up with the second-screen video. */
+    public long getSessionStartedElapsedMs() {
+        return sessionStartedElapsedMs;
+    }
+
+    public long getFirstVideoPtsUs() {
+        return firstVideoPtsUs;
+    }
+
+    public long getFirstVideoWriteUs() {
+        return firstVideoWriteUs;
     }
 
     /** Stops capture, flushes both encoders, finalizes the MP4, and publishes it in MediaStore. */
@@ -822,7 +836,10 @@ public final class GameScreenRecorder {
 
     private long normalizePts(boolean video, long ptsUs) {
         if (video) {
-            if (firstVideoPtsUs == Long.MIN_VALUE) firstVideoPtsUs = ptsUs;
+            if (firstVideoPtsUs == Long.MIN_VALUE) {
+                firstVideoPtsUs = ptsUs;
+                firstVideoWriteUs = System.nanoTime() / 1000L;
+            }
             return Math.max(0L, ptsUs - firstVideoPtsUs);
         }
         if (firstAudioPtsUs == Long.MIN_VALUE) firstAudioPtsUs = ptsUs;

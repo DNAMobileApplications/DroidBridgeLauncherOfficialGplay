@@ -911,3 +911,35 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     fprintf(stderr, "DroidBridgeSDL3GL: OpenJDK direct presentation/state shim v19 native loaded\n");
     return JNI_VERSION_1_6;
 }
+
+/*
+ * Max Framerate handoff for org.lwjgl.opengl.Sync (LWJGL 2 compatibility).
+ *
+ * DroidBridgeFrameCap calls this once per frame from Sync.sync(fps). The runtime
+ * answers 1 when VSync is on and its frame pacer will enforce the cap, so the
+ * Java sleep limiter is skipped and the two limiters can no longer drift
+ * against each other. 0 keeps the Java limiter. A missing runtime symbol (older
+ * libdroidbridge_runtime) also keeps the Java limiter.
+ */
+typedef int (*db_offer_java_frame_cap_fn)(int requested_fps);
+static db_offer_java_frame_cap_fn g_offer_java_frame_cap = NULL;
+static int g_offer_java_frame_cap_attempted = 0;
+
+JNIEXPORT jint JNICALL
+Java_org_lwjgl_opengl_DroidBridgeFrameCap_nativeOfferFrameCap(
+        JNIEnv *env,
+        jclass clazz,
+        jint requested_fps) {
+    (void)env;
+    (void)clazz;
+    if (g_offer_java_frame_cap == NULL && !g_offer_java_frame_cap_attempted) {
+        g_offer_java_frame_cap_attempted = 1;
+        g_offer_java_frame_cap = (db_offer_java_frame_cap_fn)resolve_runtime_state_symbol(
+                "droidbridge_offer_java_frame_cap");
+        fprintf(stderr,
+                "DroidBridgeFrameCap: runtime frame-cap bridge %s\n",
+                g_offer_java_frame_cap != NULL ? "resolved" : "unavailable; keeping LWJGL Sync limiter");
+    }
+    if (g_offer_java_frame_cap == NULL) return 0;
+    return (jint)g_offer_java_frame_cap((int)requested_fps);
+}

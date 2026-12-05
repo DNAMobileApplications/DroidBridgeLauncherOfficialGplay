@@ -65,6 +65,13 @@ public final class LauncherPreferences {
     private static final String KEY_DUAL_SCREEN_ASPECT_RATIO = "dual_screen_aspect_ratio";
     private static final String KEY_DUAL_SCREEN_FPS_ENABLED = "dual_screen_fps_enabled";
     private static final String KEY_DUAL_SCREEN_TOP_TOUCH_CONTROLS = "dual_screen_top_touch_controls";
+    private static final String KEY_DUAL_SCREEN_MENU_DISPLAY = "dual_screen_menu_display";
+    /** Dual screen: the in-game settings menu opens where it always did. */
+    public static final String DUAL_SCREEN_MENU_DISPLAY_DEFAULT = "default";
+    /** Dual screen: the in-game settings menu opens on the device's built-in display. */
+    public static final String DUAL_SCREEN_MENU_DISPLAY_INTERNAL = "internal";
+    /** Dual screen: the in-game settings menu opens on the other (external) display. */
+    public static final String DUAL_SCREEN_MENU_DISPLAY_EXTERNAL = "external";
     private static final String KEY_THOR_DUAL_SCREEN_DEFAULT_APPLIED = "thor_dual_screen_default_applied_v4";
     private static final String SHARED_DUAL_SCREEN_STATE_FILE = "droidbridge_dual_screen_preferences.properties";
     private static final String DUAL_SCREEN_BACKGROUND_DIRECTORY = "dual_screen";
@@ -107,6 +114,7 @@ public final class LauncherPreferences {
     private static final String KEY_LAUNCHER_THEME = "launcher_theme";
     private static final String KEY_USE_BMCLAPI = "use_bmclapi_download_source";
     private static final String KEY_ENABLE_SUSTAINED_PERFORMANCE = "enable_sustained_performance";
+    private static final String KEY_ENABLE_PERFORMANCE_LOGGER = "enable_performance_logger";
     private static final String KEY_FORCE_HIGH_REFRESH_RATE = "force_high_refresh_rate";
     private static final String KEY_SEASONAL_ANIMATIONS_ENABLED = "seasonal_animations_enabled";
     private static final String KEY_SEASONAL_ANIMATIONS_OPACITY_PERCENT = "seasonal_animations_opacity_percent";
@@ -242,6 +250,19 @@ public final class LauncherPreferences {
 
     public static void setSustainedPerformanceEnabled(@NonNull Context context, boolean enabled) {
         saveBoolean(context, KEY_ENABLE_SUSTAINED_PERFORMANCE, enabled);
+    }
+
+    /**
+     * Writes a DroidBridgePerf frame-time summary (FPS, 1% low, p99/max frame time,
+     * hitch counts, swap time, VSync/pacer state) to latestlog every 10 seconds.
+     * Off by default; it is a diagnostic aid, not something players need running.
+     */
+    public static boolean isPerformanceLoggerEnabled(@NonNull Context context) {
+        return prefs(context).getBoolean(KEY_ENABLE_PERFORMANCE_LOGGER, false);
+    }
+
+    public static void setPerformanceLoggerEnabled(@NonNull Context context, boolean enabled) {
+        saveBoolean(context, KEY_ENABLE_PERFORMANCE_LOGGER, enabled);
     }
 
     /**
@@ -825,6 +846,25 @@ public final class LauncherPreferences {
             boolean enabled
     ) {
         saveBoolean(context, KEY_DUAL_SCREEN_TOP_TOUCH_CONTROLS, enabled);
+    }
+
+    /** Dual screen: the display the in-game launcher settings menu opens on (Java and engines). */
+    @NonNull
+    public static String getDualScreenMenuDisplay(@NonNull Context context) {
+        String value = prefs(context).getString(KEY_DUAL_SCREEN_MENU_DISPLAY, DUAL_SCREEN_MENU_DISPLAY_DEFAULT);
+        if (DUAL_SCREEN_MENU_DISPLAY_INTERNAL.equals(value)
+                || DUAL_SCREEN_MENU_DISPLAY_EXTERNAL.equals(value)) {
+            return value;
+        }
+        return DUAL_SCREEN_MENU_DISPLAY_DEFAULT;
+    }
+
+    public static void setDualScreenMenuDisplay(@NonNull Context context, @Nullable String value) {
+        String stored = DUAL_SCREEN_MENU_DISPLAY_INTERNAL.equals(value)
+                || DUAL_SCREEN_MENU_DISPLAY_EXTERNAL.equals(value)
+                ? value : DUAL_SCREEN_MENU_DISPLAY_DEFAULT;
+        boolean saved = prefs(context).edit().putString(KEY_DUAL_SCREEN_MENU_DISPLAY, stored).commit();
+        if (!saved) prefs(context).edit().putString(KEY_DUAL_SCREEN_MENU_DISPLAY, stored).apply();
     }
 
     public static void clearDualScreenMapFrameImage(@NonNull Context context) {

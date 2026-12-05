@@ -229,6 +229,12 @@ public final class JavaRuntimeBootstrap {
         boolean cleanroomOwnsSdl3 = isCleanroomLwjglyLaunch(plan);
         env.put("DROIDBRIDGE_CLEANROOM_OWNS_SDL3", cleanroomOwnsSdl3 ? "1" : "");
 
+        // Native DroidBridgePerf frame-time logger (egl_bridge.c). Opt-in from
+        // Launcher Settings; the native side treats anything but "1" as off.
+        env.put("DROIDBRIDGE_PERF_LOG",
+                ca.dnamobile.droidbridgelauncher.settings.LauncherPreferences
+                        .isPerformanceLoggerEnabled(context) ? "1" : "0");
+
         env.put("JAVA_HOME", plan.getRuntimeDirectory().getAbsolutePath());
         env.put("HOME", plan.getGameDirectory().getAbsolutePath());
         env.put("TMPDIR", PathManager.DIR_CACHE.getAbsolutePath());

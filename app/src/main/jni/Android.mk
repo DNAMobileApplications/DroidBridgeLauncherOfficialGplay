@@ -167,6 +167,22 @@ LOCAL_SRC_FILES := sdl3_mobileglues_egl_shim.cpp
 LOCAL_CPPFLAGS += -std=c++17 -fno-exceptions -fno-rtti
 include $(BUILD_SHARED_LIBRARY)
 
+# Cleanroom 0.7+ (lwjgly) Vulkan Zink / Turnip EGL facade.
+#
+# Cleanroom creates its GL context through SDL3, which on Android only works
+# through EGL. Zink runs on OSMesa (no EGL) and locks the Android window as a
+# CPU producer, so this library gives SDL a self-contained EGL 1.5 surface that
+# never creates a real EGLSurface and forwards context/make-current/swap/proc
+# lookup to libdroidbridge_runtime's droidbridge_cleanroom_zink_* functions.
+# Selected only by GameActivity.configureSdl3WrappedOpenGlEnvironment for a
+# Cleanroom-owned SDL3 launch with the Vulkan Zink renderer.
+include $(CLEAR_VARS)
+LOCAL_MODULE := droidbridge_sdl3_zink_egl
+LOCAL_LDLIBS := -ldl -llog
+LOCAL_SRC_FILES := sdl3_zink_egl_facade.c
+LOCAL_CFLAGS += -std=gnu11 -O2
+include $(BUILD_SHARED_LIBRARY)
+
 
 include $(CLEAR_VARS)
 LOCAL_MODULE := exithook

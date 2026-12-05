@@ -1099,6 +1099,8 @@ public final class JavaLaunchBuilder {
                 effectiveMinecraftVersionId
         );
 
+        upgradeLegacyForgeAsmAllIfNeeded(jars, mavenJarPaths, versionJson);
+
         // Beta 1.7.3 declares ASM 4.1 as the combined asm-all artifact.
         // Babric's modern Fabric Loader also declares modular ASM 9.x libraries.
         // Loading both fails Fabric Loader's duplicate ClassReader verification
@@ -1609,6 +1611,55 @@ public final class JavaLaunchBuilder {
                 createMavenLibrary("com.mojang:jtracy:1.0.29"),
                 "legacy critical Minecraft library fallback"
         );
+    }
+
+    /**
+     * Forge 1.6.x (and early 1.7.2 builds) ship org.ow2.asm:asm-all:4.x. ASM 4's ClassReader
+     * throws IllegalArgumentException for any class newer than Java 7 (major 51). On desktop that
+     * never happens because LWJGL 2 is Java 6 bytecode, but DroidBridge's Android LWJGL bridge
+     * (lwjgl-glfw-classes.jar) is Java 8 (major 52). FML's deobfuscating remapper reads those
+     * classes the first time Minecraft references org.lwjgl.*, so 1.6.4 died with
+     * NoClassDefFoundError: net/minecraft/client/Minecraft caused by ClassReader.<init>.
+     *
+     * ASM 5.0.3 is what Forge 1.7.10 ships for exactly this reason (Java 8 support) and keeps the
+     * ASM 4 API that FML 1.6.x is compiled against, so swap it in for launchwrapper Forge only.
+     */
+    private void upgradeLegacyForgeAsmAllIfNeeded(
+            @NonNull LinkedHashMap<String, File> jars,
+            @NonNull LinkedHashMap<String, String> mavenJarPaths,
+            @NonNull JSONObject versionJson
+    ) throws Exception {
+        String launchInfo = (versionJson.optString("mainClass", "") + " "
+                + versionJson.optString("minecraftArguments", "")).toLowerCase(Locale.ROOT);
+        if (!launchInfo.contains("fmltweaker")) return;
+
+        String asmAllPath = mavenJarPaths.get("org.ow2.asm:asm-all");
+        if (asmAllPath == null) return;
+        String normalized = asmAllPath.replace('\\', '/');
+        if (!normalized.contains("/org/ow2/asm/asm-all/4.")) return;
+
+        final String replacementName = "org.ow2.asm:asm-all:5.0.3";
+        String path = artifactToPath(replacementName);
+        if (path == null || path.isEmpty()) return;
+
+        JSONObject artifact = new JSONObject();
+        artifact.put("path", path);
+        artifact.put("url", "https://repo1.maven.org/maven2/" + path);
+        JSONObject downloads = new JSONObject();
+        downloads.put("artifact", artifact);
+        JSONObject replacement = new JSONObject();
+        replacement.put("name", replacementName);
+        replacement.put("downloads", downloads);
+
+        File replacementJar = new File(MinecraftVersionInstaller.getLibrariesDirectory(), path);
+        if (!ensureLibraryJarForLaunch(replacement, path, replacementJar)) {
+            Logging.i(TAG, "Legacy Forge ASM upgrade unavailable; keeping " + asmAllPath
+                    + " (FML will fail on Java 8 LWJGL bridge classes)");
+            return;
+        }
+
+        addMavenLibraryToClasspath(jars, mavenJarPaths, replacement,
+                "legacy Forge ASM 5 upgrade (ASM 4 cannot read Java 8 LWJGL bridge classes)");
     }
 
     private void addMavenLibraryToClasspath(
@@ -2680,6 +2731,13 @@ public final class JavaLaunchBuilder {
         args.add("-Dlog4j2.formatMsgNoLookups=true");
         if (legacyForgeRuntime) {
             addLegacyForgeLog4jPatchArg(args);
+            // FML 1.6.x-1.7.x verifies Mojang's signature on ClientBrandRetriever and calls
+            // System.exit when it can't ("CRITICAL TAMPERING WITH MINECRAFT"). That check is a
+            // false positive on Android, so it stopped Forge 1.6.4 before the game window opened.
+            // Desktop launchers such as HMCL pass these same flags on every Forge launch.
+            addJvmArgIfMissing(args, "-Dfml.ignoreInvalidMinecraftCertificates=true");
+            addJvmArgIfMissing(args, "-Dfml.ignorePatchDiscrepancies=true");
+            Logging.i(TAG, "Applied legacy FML certificate/patch-discrepancy ignore flags.");
         }
         args.add("-Dnet.minecraft.clientmodname=" + getClientModNameForRenderer(renderer));
         args.add("-Dfml.earlyprogresswindow=false");

@@ -204,6 +204,12 @@ final class DualScreenDeckView extends FrameLayout implements DualScreenLiveBrid
         liveBridge = new DualScreenLiveBridge(this, hudStateFile, context.getCacheDir());
         controlsView.setLiveIconBridge(liveBridge);
 
+        // Two-screen crafting menu (craft.1 protocol). Added last so it sits above the rail buttons
+        // while Minecraft's inventory/crafting table is open; draws nothing and passes every touch
+        // through otherwise.
+        addView(new DualScreenCraftMenuView(context, hudStateFile, controlsView),
+                new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
         post(this::updateLowerScreenMenuLayout);
     }
 

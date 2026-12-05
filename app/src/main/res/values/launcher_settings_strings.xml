@@ -487,4 +487,12 @@ The current data folder will be moved aside first so it can be recovered manuall
     <string name="renderer_download_towo_summary">A fork of MobileGlues that fixes Minecraft 26.3 and newer. Recommended if you play 26.3+.</string>
     <string name="renderer_download_towo_button">Download TOWO Fork</string>
 
+    <!-- Per-modpack Performance Mode (assets/modpack_performance_profiles.json) -->
+    <string name="per_instance_performance_mode_title">%1$s performance mode</string>
+    <string name="per_instance_performance_mode_summary">Turns off visual-only mods that cost a lot of performance on Android. Worlds, items, quests and progression are not affected. Turn it off to bring every mod back.</string>
+    <string name="per_instance_performance_mode_switch">Enable performance mode</string>
+    <string name="per_instance_performance_mode_list_header">Mods turned off while enabled:</string>
+    <string name="per_instance_performance_mode_not_installed">not installed</string>
+    <string name="per_instance_performance_mode_kept">kept on by you</string>
+    <string name="per_instance_performance_mode_hint">You can turn any of these back on from the instance\'s mod list and performance mode will remember it.</string>
 </resources>

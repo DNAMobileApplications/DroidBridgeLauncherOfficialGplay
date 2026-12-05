@@ -83,6 +83,8 @@ public final class DualScreenViewRecorder {
     private long videoSampleCount;
     private long videoEncodedBytes;
     private long sessionStartedElapsedMs;
+    private long firstVideoPtsUs = Long.MIN_VALUE;
+    private long firstVideoWriteUs = Long.MIN_VALUE;
     private int videoTrack = -1;
     @NonNull private String displayName = "";
 
@@ -129,6 +131,7 @@ public final class DualScreenViewRecorder {
         }
 
         sessionStartedElapsedMs = SystemClock.elapsedRealtime();
+        DualScreenVideoCombiner.noteSecondScreenStarted(context, sessionStartedElapsedMs);
         String startStage = "create-output";
         try {
             createOutput();
@@ -395,6 +398,10 @@ public final class DualScreenViewRecorder {
                     MediaMuxer activeMuxer = muxer;
                     if (activeMuxer != null && videoTrack >= 0) {
                         activeMuxer.writeSampleData(videoTrack, output, info);
+                        if (!wroteVideoSample) {
+                            firstVideoPtsUs = info.presentationTimeUs;
+                            firstVideoWriteUs = System.nanoTime() / 1000L;
+                        }
                         wroteVideoSample = true;
                         videoSampleCount++;
                         videoEncodedBytes += Math.max(0, info.size);
@@ -489,6 +496,10 @@ public final class DualScreenViewRecorder {
                 outputUri = null;
             }
         }
+
+        // Tell the recording service (other process) where this MP4 is, for the optional combined video.
+        DualScreenVideoCombiner.noteSecondScreenFinished(context, sessionStartedElapsedMs,
+                publish && wroteVideoSample, uri, firstVideoPtsUs, firstVideoWriteUs);
     }
 
     private void waitForUiThreadTurn() {

@@ -43,6 +43,7 @@ import java.security.SecureRandom;
 import java.util.Locale;
 
 import ca.dnamobile.droidbridgelauncher.LauncherSettingsActivity;
+import ca.dnamobile.droidbridgelauncher.engine.EngineWindowLayout;
 import ca.dnamobile.droidbridgelauncher.data.AccountStore;
 import ca.dnamobile.droidbridgelauncher.fancymenu.MicrosoftAuthConfigPersonal;
 import ca.dnamobile.droidbridgelauncher.fancymenu.MicrosoftAuthManagerPersonal;
@@ -491,6 +492,8 @@ public final class HorizonLaunchActivity extends AppCompatActivity {
         // DroidBridge owns the launcher, settings and controls: HorizonActivity always enters
         // Horizon's embedded autoplay path with DroidBridge's controls.
         HorizonGraphics.applyTo(this, intent);
+        // the Experimental Game Resolution (4:3...) and the Resolution Scale, as the Java engine's
+        EngineWindowLayout.putResolution(this, source.getStringExtra(EXTRA_INSTANCE_KEY), intent);
         copyExtra(source, EXTRA_GAME_DIR, intent, HorizonActivity.EXTRA_GAME_DIR);
         copyExtra(source, EXTRA_QUICK_PLAY_WORLD, intent, HorizonActivity.EXTRA_QUICK_PLAY_WORLD);
         copyExtra(source, EXTRA_QUICK_PLAY_SERVER, intent, HorizonActivity.EXTRA_QUICK_PLAY_SERVER);
@@ -498,7 +501,9 @@ public final class HorizonLaunchActivity extends AppCompatActivity {
                 + source.getStringExtra(EXTRA_INSTANCE_KEY)
                 + " autoplay=true droidbridgeControls=true");
         try {
-            startActivity(intent);
+            // (Dual Screen Support's Swap Screens: the game starts on the display it belongs on)
+            startActivity(intent,
+                    ca.dnamobile.droidbridgelauncher.dualscreen.EngineDualScreen.launchOptions(this));
             overridePendingTransition(0, 0);
         } catch (Throwable throwable) {
             Logging.e(TAG, "Could not start the Horizon engine", throwable);

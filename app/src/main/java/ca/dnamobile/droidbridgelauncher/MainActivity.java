@@ -1964,6 +1964,23 @@ public class MainActivity extends ControllerNavigationActivity {
         }
     }
 
+    /**
+     * A "Rust Engine" instance from the create dialog starts on its Rust engine (Rust Craft
+     * or Horizon); its Game Engine setting can switch it back to Java.
+     */
+    private void saveCreatedInstanceEngine(
+            @Nullable String instanceId,
+            @Nullable String instanceName,
+            @NonNull CreateInstanceDialog.Request request
+    ) {
+        if (request.engine == null) return;
+        ca.dnamobile.droidbridgelauncher.engine.EnginePreferences.set(
+                MainActivity.this,
+                InstanceLaunchSettings.resolveInstanceKey(instanceId, instanceName),
+                request.engine
+        );
+    }
+
     private void createInstanceFromRequest(@NonNull CreateInstanceDialog.Request request) {
         if (ControlsMain.toastAndBlockIfInvalidSignature(this)) {
             return;
@@ -2062,6 +2079,10 @@ public class MainActivity extends ControllerNavigationActivity {
                     syncSelectedStorageMirrorToTree(progressListener);
 
                     final String sharedLaunchVersionId = launchVersionId;
+                    saveCreatedInstanceEngine(LauncherInstance.sharedInstanceId(
+                            sharedLaunchVersionId,
+                            new java.io.File(PathManager.DIR_MINECRAFT_HOME)
+                    ), null, request);
                     runInstallCompletionOnUi(() -> {
                         refreshInstancesAndRebind(false);
                         if (LauncherPreferences.isShowSharedInstalls(MainActivity.this)) {
@@ -2101,6 +2122,7 @@ public class MainActivity extends ControllerNavigationActivity {
                         request.iconUri,
                         true
                 );
+                saveCreatedInstanceEngine(instance.getId(), instance.getName(), request);
 
                 ensureModsDirectoryForLoader(request.loader, instance);
                 syncSelectedStorageMirrorToTree(progressListener);

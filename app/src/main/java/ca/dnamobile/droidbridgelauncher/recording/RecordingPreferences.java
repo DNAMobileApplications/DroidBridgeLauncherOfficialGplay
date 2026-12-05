@@ -20,6 +20,7 @@ public final class RecordingPreferences {
     private static final String PREFS_NAME = "droidbridge_recording_preferences";
     private static final String KEY_HIDE_TOUCH_CONTROLS = "hide_touch_controls_in_recording";
     private static final String KEY_RECORD_BOTH_SCREENS = "record_both_screens";
+    private static final String KEY_COMBINE_BOTH_SCREENS = "combine_both_screens_video";
     private static final String KEY_AUDIO_MODE = "recording_audio_mode";
     private static final String KEY_VIDEO_PRESET = "recording_video_preset";
     private static final String KEY_VIDEO_FRAME_RATE = "recording_video_frame_rate";
@@ -195,6 +196,21 @@ public final class RecordingPreferences {
         if (AUDIO_MODE_VOICE_ONLY.equals(mode)) return AUDIO_MODE_VOICE_ONLY;
         if (AUDIO_MODE_VOICE_AND_GAME.equals(mode)) return AUDIO_MODE_VOICE_AND_GAME;
         return AUDIO_MODE_GAME_ONLY;
+    }
+
+    /**
+     * When enabled with "Record both screens", DroidBridge also saves one combined MP4 with the
+     * Minecraft screen stacked above the second screen (see DualScreenVideoCombiner).
+     */
+    public static boolean isCombineBothScreensEnabled(@NonNull Context context) {
+        return prefs(context).getBoolean(KEY_COMBINE_BOTH_SCREENS, false);
+    }
+
+    public static void setCombineBothScreensEnabled(@NonNull Context context, boolean enabled) {
+        boolean saved = prefs(context).edit().putBoolean(KEY_COMBINE_BOTH_SCREENS, enabled).commit();
+        if (!saved) {
+            prefs(context).edit().putBoolean(KEY_COMBINE_BOTH_SCREENS, enabled).apply();
+        }
     }
 
     public static void setRecordBothScreensEnabled(@NonNull Context context, boolean enabled) {

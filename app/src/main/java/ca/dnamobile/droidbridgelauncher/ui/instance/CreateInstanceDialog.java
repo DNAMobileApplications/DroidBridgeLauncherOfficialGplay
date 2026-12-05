@@ -55,6 +55,9 @@ import java.util.Set;
 
 import ca.dnamobile.droidbridgelauncher.R;
 import ca.dnamobile.droidbridgelauncher.data.model.MinecraftVersion;
+import ca.dnamobile.droidbridgelauncher.engine.GameEngine;
+import ca.dnamobile.droidbridgelauncher.engine.horizon.HorizonEngine;
+import ca.dnamobile.droidbridgelauncher.engine.rustcraft.RustcraftEngine;
 import ca.dnamobile.droidbridgelauncher.ui.version.CleanroomSupport;
 import ca.dnamobile.droidbridgelauncher.ui.version.LoaderVersionResolver;
 
@@ -65,6 +68,9 @@ import ca.dnamobile.droidbridgelauncher.ui.version.LoaderVersionResolver;
  * - Minecraft version uses an exposed dropdown.
  * - Loader version is resolved dynamically from the selected loader + Minecraft version.
  * - Vanilla, Fabric, Forge, and NeoForge are visible/selectable in the UI.
+ * - "Rust Engine" lists only the versions a Rust engine plays on this device right now
+ *   (Rust Craft's title updates in this APK, Horizon's 26.3) and creates a vanilla
+ *   instance set to that engine. Its Game Engine setting can still switch it to Java.
  *
  * NeoForge installation is wired through NeoForgeInstaller and follows the same
  * protected shared-cache behavior as Forge/Fabric.
@@ -86,6 +92,9 @@ public final class CreateInstanceDialog {
         @Nullable
         public final Uri iconUri;
         public final boolean isolatedInstance;
+        /** The engine to save for the new instance; null keeps the Java default. */
+        @Nullable
+        public final GameEngine engine;
         Request(
                 @NonNull String name,
                 @NonNull String loader,
@@ -93,7 +102,8 @@ public final class CreateInstanceDialog {
                 @NonNull String minecraftVersionId,
                 @NonNull String versionType,
                 @Nullable Uri iconUri,
-                boolean isolatedInstance
+                boolean isolatedInstance,
+                @Nullable GameEngine engine
         ) {
             this.name = name;
             this.loader = loader;
@@ -102,6 +112,7 @@ public final class CreateInstanceDialog {
             this.versionType = versionType;
             this.iconUri = iconUri;
             this.isolatedInstance = isolatedInstance;
+            this.engine = engine;
         }
     }
 
@@ -110,6 +121,8 @@ public final class CreateInstanceDialog {
     private static final String LOADER_FORGE = "Forge";
     private static final String LOADER_NEOFORGE = "NeoForge";
     private static final String LOADER_CLEANROOM = "Cleanroom";
+    /** Not a mod loader: a vanilla instance that starts on a Rust engine. */
+    private static final String LOADER_RUST = "Rust Engine";
     private static final String OPTIFINE_DOWNLOADS_URL = "https://optifine.net/downloads";
 
     private static final String TYPE_RELEASE = "release";
@@ -160,6 +173,53 @@ public final class CreateInstanceDialog {
     @NonNull
     private String getSelectedLoaderName() {
         return selectedLoader;
+    }
+
+    private boolean isRustSelected() {
+        return LOADER_RUST.equalsIgnoreCase(selectedLoader);
+    }
+
+    /** The loader the instance is created with: a Rust engine instance is vanilla. */
+    @NonNull
+    private String getRequestLoaderName() {
+        return isRustSelected() ? LOADER_VANILLA : selectedLoader;
+    }
+
+    /** The Rust engine that plays {@code versionId} on this device now, or null. */
+    @Nullable
+    private GameEngine rustEngineFor(@Nullable String versionId) {
+        if (versionId == null) return null;
+        try {
+            if (RustcraftEngine.isAvailableFor(activity, versionId, LOADER_VANILLA)) {
+                return GameEngine.RUSTCRAFT;
+            }
+            if (HorizonEngine.isAvailableFor(activity, versionId, LOADER_VANILLA)) {
+                return GameEngine.HORIZON;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** "Rust Craft TU8" or "Horizon": which Rust engine plays this version. */
+    @NonNull
+    private String rustEngineLabel(@NonNull String versionId) {
+        GameEngine engine = rustEngineFor(versionId);
+        if (engine == GameEngine.RUSTCRAFT) {
+            RustcraftEngine.TitleUpdate tu = RustcraftEngine.forVersion(versionId);
+            return tu == null ? "Rust Craft" : "Rust Craft TU" + tu.number;
+        }
+        return engine == GameEngine.HORIZON ? "Horizon" : "Rust";
+    }
+
+    /** True when some release in the version list can be played on a Rust engine here. */
+    private boolean hasAnyRustVersion() {
+        for (MinecraftVersion version : allVersions) {
+            if (TYPE_RELEASE.equals(version.getType()) && rustEngineFor(version.getId()) != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Nullable
@@ -482,6 +542,7 @@ public final class CreateInstanceDialog {
         group.addView(createLoaderChip(LOADER_FORGE, false));
         group.addView(createLoaderChip(LOADER_NEOFORGE, false));
         group.addView(createLoaderChip(LOADER_CLEANROOM, false));
+        if (hasAnyRustVersion()) group.addView(createLoaderChip(LOADER_RUST, false));
         group.addView(createOptiFineWebsiteChip());
 
         return group;
@@ -504,9 +565,10 @@ public final class CreateInstanceDialog {
     private Chip createLoaderChip(@NonNull String title, boolean checked) {
         Chip chip = createChip(title, true, checked);
         chip.setOnClickListener(view -> {
-            boolean wasCleanroom = LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader);
+            // Cleanroom and the Rust engines each have a version list of their own
+            boolean wasCleanroom = LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader) || isRustSelected();
             selectedLoader = title;
-            boolean isCleanroom = LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader);
+            boolean isCleanroom = LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader) || isRustSelected();
 
             if (isCleanroom) {
                 selectedType = TYPE_RELEASE;
@@ -538,7 +600,8 @@ public final class CreateInstanceDialog {
         Chip chip = createChip(title, true, checked);
         if (TYPE_RELEASE.equals(type)) releaseTypeChip = chip;
         chip.setOnClickListener(view -> {
-            if (LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader) && !TYPE_RELEASE.equals(type)) {
+            if ((LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader) || isRustSelected())
+                    && !TYPE_RELEASE.equals(type)) {
                 selectedType = TYPE_RELEASE;
                 if (releaseTypeChip != null) releaseTypeChip.setChecked(true);
                 return;
@@ -568,6 +631,12 @@ public final class CreateInstanceDialog {
             if (!selectedType.equals(version.getType())) continue;
             if (LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader)
                     && !CleanroomSupport.MINECRAFT_VERSION.equals(version.getId())) {
+                continue;
+            }
+            if (isRustSelected()) {
+                if (rustEngineFor(version.getId()) == null) continue;
+                filteredVersions.add(version);
+                labels.add(version.getId() + " (" + rustEngineLabel(version.getId()) + ")");
                 continue;
             }
             filteredVersions.add(version);
@@ -600,6 +669,16 @@ public final class CreateInstanceDialog {
 
         if (minecraftVersion == null) {
             setLoaderVersionOptions(new ArrayList<>(), activity.getString(R.string.create_instance_no_versions), false);
+            return;
+        }
+
+        if (isRustSelected()) {
+            ArrayList<LoaderVersionResolver.LoaderVersionOption> rust = new ArrayList<>();
+            String engineLabel = rustEngineLabel(minecraftVersion.getId());
+            rust.add(new LoaderVersionResolver.LoaderVersionOption(engineLabel + " (no mod loader)", ""));
+            setLoaderVersionOptions(rust,
+                    "Starts on " + engineLabel + ". Switch it to Java any time in the instance's Game Engine setting.",
+                    true);
             return;
         }
 
@@ -674,7 +753,10 @@ public final class CreateInstanceDialog {
         loaderVersionDropdown.setText(labels.isEmpty() ? "" : labels.get(0), false);
 
         if (loaderVersionStatus != null) loaderVersionStatus.setText(status);
-        if (createButton != null) createButton.setEnabled(LOADER_VANILLA.equalsIgnoreCase(selectedLoader) || !loaderVersionOptions.isEmpty());
+        if (createButton != null) {
+            createButton.setEnabled(LOADER_VANILLA.equalsIgnoreCase(selectedLoader)
+                    || (isRustSelected() ? !filteredVersions.isEmpty() : !loaderVersionOptions.isEmpty()));
+        }
         updateLoaderVersionStatus();
     }
 
@@ -684,6 +766,9 @@ public final class CreateInstanceDialog {
         LoaderVersionResolver.LoaderVersionOption option = loaderVersionOptions.get(Math.max(0, Math.min(selectedLoaderVersionIndex, loaderVersionOptions.size() - 1)));
         if (LOADER_VANILLA.equalsIgnoreCase(selectedLoader)) {
             loaderVersionStatus.setText(R.string.create_instance_loader_version_auto);
+        } else if (isRustSelected()) {
+            loaderVersionStatus.setText("Starts on " + option.displayName.replace(" (no mod loader)", "")
+                    + ". Switch it to Java any time in the instance's Game Engine setting.");
         } else {
             loaderVersionStatus.setText(activity.getString(R.string.create_instance_loader_version_selected, option.displayName));
         }
@@ -700,6 +785,8 @@ public final class CreateInstanceDialog {
             versionHelp.setText(R.string.create_instance_neoforge_summary);
         } else if (LOADER_CLEANROOM.equalsIgnoreCase(selectedLoader)) {
             versionHelp.setText("Cleanroom is available only for Minecraft 1.12.2. DroidBridge will preserve its generated loader profile and automatically use Java 21 or Java 25 for the selected Cleanroom build.");
+        } else if (isRustSelected()) {
+            versionHelp.setText("Rust Engine lists only the versions you can play on a Rust engine on this device right now: Rust Craft (Minecraft rewritten in Rust, singleplayer) and Horizon (vanilla 26.3 in Rust). The instance is vanilla and starts on its Rust engine; Java mods don't load there. To play it on Java instead, change Game Engine in the instance's settings.");
         } else {
             versionHelp.setText(R.string.create_instance_per_instance_summary);
         }
@@ -718,7 +805,7 @@ public final class CreateInstanceDialog {
         }
 
 
-        if (!LOADER_VANILLA.equalsIgnoreCase(selectedLoader) && loaderVersionOptions.isEmpty()) {
+        if (!LOADER_VANILLA.equalsIgnoreCase(selectedLoader) && !isRustSelected() && loaderVersionOptions.isEmpty()) {
             versionHelp.setText(R.string.create_instance_loader_version_required);
             return;
         }
@@ -736,12 +823,13 @@ public final class CreateInstanceDialog {
 
         listener.onCreateInstance(new Request(
                 name,
-                getSelectedLoaderName(),
-                getSelectedLoaderVersion(),
+                getRequestLoaderName(),
+                isRustSelected() ? null : getSelectedLoaderVersion(),
                 version.getId(),
                 selectedType,
                 iconUri,
-                isolatedInstance
+                isolatedInstance,
+                isRustSelected() ? rustEngineFor(version.getId()) : null
         ));
 
         if (dialog != null) dialog.dismiss();

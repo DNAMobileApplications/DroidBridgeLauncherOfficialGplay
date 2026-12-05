@@ -337,6 +337,28 @@ final class DualScreenLiveBridge implements Closeable {
         requestIconInternal(itemId, false);
     }
 
+    /**
+     * Crafting menu: forget this icon (memory and response file) and ask the game to draw it again, so a PNG
+     * written by an older mod build is never kept. The old bitmap is dropped, not recycled: a draw may still hold it.
+     */
+    void requestIconRedraw(@Nullable String itemId) {
+        final String key = normalizeKey(itemId);
+        if (key.isEmpty() || "minecraft:air".equals(key)) return;
+        Handler handler;
+        synchronized (lock) {
+            if (!running || !protocolReady) return;
+            iconCache.remove(key);
+            iconUpdatedAtMs.remove(key);
+            exhaustedUntilMs.remove(key);
+            handler = ioHandler;
+        }
+        if (handler == null) return;
+        handler.post(() -> {
+            deleteResponseOnIoThread(key);
+            requestIconInternal(key, false);
+        });
+    }
+
     void requestIconFresh(@Nullable String itemId) {
         requestIconInternal(itemId, true);
     }

@@ -209,6 +209,10 @@ public final class LaunchGame {
 
             ensureInstalled(launchVersionId);
             WebDroidBrowserConflictMitigation.prepare(gameDirectory, LaunchGame::safeAppendLog);
+            // Per-modpack Performance Mode: turn the pack's visual-only mods off (or back on)
+            // before anything scans the mods folder, so the mod list below matches the launch.
+            ca.dnamobile.droidbridgelauncher.modcompat.ModpackPerformanceMode.sync(
+                    context, instance, gameDirectory, instanceSettingsKey, LaunchGame::safeAppendLog);
             PreLaunchModScan modScan = PreLaunchModScan.scan(gameDirectory);
             Renderers.reload(context);
             RendererInterface renderer = resolveRendererForLaunch(
@@ -1333,6 +1337,10 @@ public final class LaunchGame {
             AndroidModpackCrashMitigation.prepare(gameDirectory);
         }
 
+        // FerriteCore + a Lithium port (Canary/Radium) crash in Blocks.<clinit> unless
+        // FerriteCore's populateNeighborTable option is on (MCSX, every renderer).
+        ca.dnamobile.droidbridgelauncher.modcompat.FerriteCoreNeighborTableCompat.prepare(gameDirectory);
+
         // MobileGlues no longer needs the Sodium shader rewrite. This call is
         // gated to legacy state and only restores files modified by old builds.
         if (modScan.needsSodiumMobileGluesMaintenance()) {
@@ -1707,6 +1715,8 @@ public final class LaunchGame {
                 + onOff(LauncherPreferences.isSustainedPerformanceEnabled(context)));
         safeAppendLog("High refresh override: "
                 + onOff(LauncherPreferences.isForceHighRefreshRateEnabled(context)));
+        safeAppendLog("Performance logger: "
+                + onOff(LauncherPreferences.isPerformanceLoggerEnabled(context)));
 
         GameResolutionSettings.Profile resolutionOverride =
                 InstanceLaunchSettings.resolveResolutionProfileOverride(perInstanceSettings);

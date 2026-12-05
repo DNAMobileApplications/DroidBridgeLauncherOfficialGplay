@@ -29,6 +29,22 @@
 
 static const char* g_LogTag = "GLBridge";
 
+/*
+ * Kopper Zink resolution scale.
+ *
+ * Kopper keeps the Android window/EGL surface at the physical size and lets the
+ * final present stretch Minecraft's smaller logical frame (see
+ * DroidBridgeKopperPresentScale in lwjgl_dlopen_hook.c). That only catches games
+ * that end the frame with a framebuffer blit to FBO 0 (modern versions). Older
+ * versions (for example 1.12.2) draw straight into the default framebuffer at
+ * the logical size, which left the image in the lower-left corner of the screen.
+ *
+ * For those frames, copy the logical rectangle into a private renderbuffer and
+ * blit it back stretched over the whole drawable right before eglSwapBuffers.
+ * The EGL surface and native window are never resized or recreated.
+ */
+volatile int droidbridge_kopper_present_scaled = 0;
+
 #ifndef EGL_PLATFORM_ANDROID_KHR
 #define EGL_PLATFORM_ANDROID_KHR 0x3141
 #endif
@@ -134,6 +150,193 @@ static bool should_force_desktop_gl(void) {
            || (env_enabled("DROIDBRIDGE_MESA")
                && (env_is("DROIDBRIDGE_MESA_MODE", "zink_turnip")
                    || env_is("DROIDBRIDGE_RENDERER_MESA_MODE", "zink_turnip")));
+}
+
+typedef void (*gb_gen_fn)(int n, unsigned int* ids);
+typedef void (*gb_bind_fn)(unsigned int target, unsigned int id);
+typedef void (*gb_rb_storage_fn)(unsigned int target, unsigned int format, int w, int h);
+typedef void (*gb_fb_rb_fn)(unsigned int target, unsigned int attachment,
+                             unsigned int rbTarget, unsigned int rb);
+typedef unsigned int (*gb_check_fb_fn)(unsigned int target);
+typedef void (*gb_blit_fn)(int sx0, int sy0, int sx1, int sy1,
+                           int dx0, int dy0, int dx1, int dy1,
+                           unsigned int mask, unsigned int filter);
+typedef void (*gb_get_integerv_fn)(unsigned int pname, int* data);
+typedef unsigned char (*gb_is_enabled_fn)(unsigned int cap);
+typedef void (*gb_cap_fn)(unsigned int cap);
+
+#define GB_GL_READ_FRAMEBUFFER 0x8CA8
+#define GB_GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GB_GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#define GB_GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+#define GB_GL_RENDERBUFFER 0x8D41
+#define GB_GL_RENDERBUFFER_BINDING 0x8CA7
+#define GB_GL_COLOR_ATTACHMENT0 0x8CE0
+#define GB_GL_RGBA8 0x8058
+#define GB_GL_COLOR_BUFFER_BIT 0x4000
+#define GB_GL_NEAREST 0x2600
+#define GB_GL_LINEAR 0x2601
+#define GB_GL_SCISSOR_TEST 0x0C11
+#define GB_GL_FRAMEBUFFER_COMPLETE 0x8CD5
+
+static struct {
+    bool resolved;
+    bool unavailable;
+    gb_gen_fn genFramebuffers;
+    gb_gen_fn genRenderbuffers;
+    gb_bind_fn bindFramebuffer;
+    gb_bind_fn bindRenderbuffer;
+    gb_rb_storage_fn renderbufferStorage;
+    gb_fb_rb_fn framebufferRenderbuffer;
+    gb_check_fb_fn checkFramebufferStatus;
+    gb_blit_fn blitFramebuffer;
+    gb_get_integerv_fn getIntegerv;
+    gb_is_enabled_fn isEnabled;
+    gb_cap_fn enable;
+    gb_cap_fn disable;
+} g_kopper_gl;
+
+static struct {
+    EGLContext context;
+    unsigned int fbo;
+    unsigned int rbo;
+    int width;
+    int height;
+    bool failed;
+    int loggedLogicalW, loggedLogicalH, loggedDrawW, loggedDrawH;
+} g_kopper_upscale;
+
+static int g_kopper_renderer = -1;
+
+static bool gl_is_kopper_renderer(void) {
+    if (g_kopper_renderer < 0) {
+        g_kopper_renderer = (env_is("DROIDBRIDGE_RENDERER", "opengles3_desktopgl_zink_kopper")
+                || env_is("POJAV_RENDERER", "opengles3_desktopgl_zink_kopper")) ? 1 : 0;
+    }
+    return g_kopper_renderer == 1;
+}
+
+static bool gl_kopper_resolve(void) {
+    if (g_kopper_gl.resolved) return !g_kopper_gl.unavailable;
+    g_kopper_gl.resolved = true;
+    if (eglGetProcAddress_p == NULL) {
+        g_kopper_gl.unavailable = true;
+        return false;
+    }
+#define GB_RESOLVE(field, type, name) g_kopper_gl.field = (type) eglGetProcAddress_p(name)
+    GB_RESOLVE(genFramebuffers, gb_gen_fn, "glGenFramebuffers");
+    GB_RESOLVE(genRenderbuffers, gb_gen_fn, "glGenRenderbuffers");
+    GB_RESOLVE(bindFramebuffer, gb_bind_fn, "glBindFramebuffer");
+    GB_RESOLVE(bindRenderbuffer, gb_bind_fn, "glBindRenderbuffer");
+    GB_RESOLVE(renderbufferStorage, gb_rb_storage_fn, "glRenderbufferStorage");
+    GB_RESOLVE(framebufferRenderbuffer, gb_fb_rb_fn, "glFramebufferRenderbuffer");
+    GB_RESOLVE(checkFramebufferStatus, gb_check_fb_fn, "glCheckFramebufferStatus");
+    GB_RESOLVE(blitFramebuffer, gb_blit_fn, "glBlitFramebuffer");
+    GB_RESOLVE(getIntegerv, gb_get_integerv_fn, "glGetIntegerv");
+    GB_RESOLVE(isEnabled, gb_is_enabled_fn, "glIsEnabled");
+    GB_RESOLVE(enable, gb_cap_fn, "glEnable");
+    GB_RESOLVE(disable, gb_cap_fn, "glDisable");
+#undef GB_RESOLVE
+    g_kopper_gl.unavailable = g_kopper_gl.genFramebuffers == NULL
+            || g_kopper_gl.genRenderbuffers == NULL
+            || g_kopper_gl.bindFramebuffer == NULL
+            || g_kopper_gl.bindRenderbuffer == NULL
+            || g_kopper_gl.renderbufferStorage == NULL
+            || g_kopper_gl.framebufferRenderbuffer == NULL
+            || g_kopper_gl.checkFramebufferStatus == NULL
+            || g_kopper_gl.blitFramebuffer == NULL
+            || g_kopper_gl.getIntegerv == NULL
+            || g_kopper_gl.isEnabled == NULL
+            || g_kopper_gl.enable == NULL
+            || g_kopper_gl.disable == NULL;
+    if (g_kopper_gl.unavailable) {
+        gl_log(ANDROID_LOG_WARN, "KopperUpscale: GL entry points unavailable; resolution scale upscale disabled");
+    }
+    return !g_kopper_gl.unavailable;
+}
+
+static void gl_kopper_upscale_logical_frame(EGLDisplay display, gl_render_window_t* bundle) {
+    if (bundle == NULL || !gl_is_kopper_renderer() || droidbridge_environ == NULL) return;
+    if (droidbridge_kopper_present_scaled) return; /* final blit already stretched it */
+    if (eglQuerySurface_p == NULL) return;
+
+    const int logicalW = droidbridge_environ->savedWidth;
+    const int logicalH = droidbridge_environ->savedHeight;
+    EGLint drawW = 0;
+    EGLint drawH = 0;
+    if (logicalW <= 0 || logicalH <= 0) return;
+    if (display == EGL_NO_DISPLAY
+            || !eglQuerySurface_p(display, bundle->surface, EGL_WIDTH, &drawW)
+            || !eglQuerySurface_p(display, bundle->surface, EGL_HEIGHT, &drawH)
+            || drawW <= 0 || drawH <= 0) {
+        return;
+    }
+    if (logicalW == drawW && logicalH == drawH) return;
+    if (logicalW > drawW || logicalH > drawH) return; /* only upscale smaller frames */
+    if (!gl_kopper_resolve()) return;
+
+    if (g_kopper_upscale.context != bundle->context) {
+        memset(&g_kopper_upscale, 0, sizeof(g_kopper_upscale));
+        g_kopper_upscale.context = bundle->context;
+    }
+    if (g_kopper_upscale.failed) return;
+
+    int prevRead = 0;
+    int prevDraw = 0;
+    int prevRenderbuffer = 0;
+    g_kopper_gl.getIntegerv(GB_GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+    g_kopper_gl.getIntegerv(GB_GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+    g_kopper_gl.getIntegerv(GB_GL_RENDERBUFFER_BINDING, &prevRenderbuffer);
+    const bool scissor = g_kopper_gl.isEnabled(GB_GL_SCISSOR_TEST) != 0;
+
+    if (g_kopper_upscale.fbo == 0) {
+        g_kopper_gl.genFramebuffers(1, &g_kopper_upscale.fbo);
+        g_kopper_gl.genRenderbuffers(1, &g_kopper_upscale.rbo);
+    }
+    if (g_kopper_upscale.width != logicalW || g_kopper_upscale.height != logicalH) {
+        g_kopper_gl.bindRenderbuffer(GB_GL_RENDERBUFFER, g_kopper_upscale.rbo);
+        g_kopper_gl.renderbufferStorage(GB_GL_RENDERBUFFER, GB_GL_RGBA8, logicalW, logicalH);
+        g_kopper_gl.bindFramebuffer(GB_GL_DRAW_FRAMEBUFFER, g_kopper_upscale.fbo);
+        g_kopper_gl.framebufferRenderbuffer(GB_GL_DRAW_FRAMEBUFFER, GB_GL_COLOR_ATTACHMENT0,
+                                            GB_GL_RENDERBUFFER, g_kopper_upscale.rbo);
+        if (g_kopper_gl.checkFramebufferStatus(GB_GL_DRAW_FRAMEBUFFER) != GB_GL_FRAMEBUFFER_COMPLETE) {
+            g_kopper_upscale.failed = true;
+            gl_log(ANDROID_LOG_WARN, "KopperUpscale: staging framebuffer incomplete; upscale disabled");
+        } else {
+            g_kopper_upscale.width = logicalW;
+            g_kopper_upscale.height = logicalH;
+        }
+    }
+
+    if (!g_kopper_upscale.failed) {
+        if (scissor) g_kopper_gl.disable(GB_GL_SCISSOR_TEST);
+        /* default framebuffer (logical rect) -> staging */
+        g_kopper_gl.bindFramebuffer(GB_GL_READ_FRAMEBUFFER, 0);
+        g_kopper_gl.bindFramebuffer(GB_GL_DRAW_FRAMEBUFFER, g_kopper_upscale.fbo);
+        g_kopper_gl.blitFramebuffer(0, 0, logicalW, logicalH, 0, 0, logicalW, logicalH,
+                                    GB_GL_COLOR_BUFFER_BIT, GB_GL_NEAREST);
+        /* staging -> whole default framebuffer, stretched */
+        g_kopper_gl.bindFramebuffer(GB_GL_READ_FRAMEBUFFER, g_kopper_upscale.fbo);
+        g_kopper_gl.bindFramebuffer(GB_GL_DRAW_FRAMEBUFFER, 0);
+        g_kopper_gl.blitFramebuffer(0, 0, logicalW, logicalH, 0, 0, drawW, drawH,
+                                    GB_GL_COLOR_BUFFER_BIT, GB_GL_LINEAR);
+        if (scissor) g_kopper_gl.enable(GB_GL_SCISSOR_TEST);
+
+        if (g_kopper_upscale.loggedLogicalW != logicalW || g_kopper_upscale.loggedLogicalH != logicalH
+                || g_kopper_upscale.loggedDrawW != drawW || g_kopper_upscale.loggedDrawH != drawH) {
+            g_kopper_upscale.loggedLogicalW = logicalW;
+            g_kopper_upscale.loggedLogicalH = logicalH;
+            g_kopper_upscale.loggedDrawW = drawW;
+            g_kopper_upscale.loggedDrawH = drawH;
+            gl_log(ANDROID_LOG_INFO,
+                   "KopperUpscale: default-framebuffer frame stretched logical=%dx%d drawable=%dx%d",
+                   logicalW, logicalH, drawW, drawH);
+        }
+    }
+
+    g_kopper_gl.bindFramebuffer(GB_GL_READ_FRAMEBUFFER, (unsigned int) prevRead);
+    g_kopper_gl.bindFramebuffer(GB_GL_DRAW_FRAMEBUFFER, (unsigned int) prevDraw);
+    g_kopper_gl.bindRenderbuffer(GB_GL_RENDERBUFFER, (unsigned int) prevRenderbuffer);
 }
 
 static bool should_request_legacy_compat_profile(void) {
@@ -1060,6 +1263,10 @@ bool gl_release_window_surface_for_vulkan(gl_render_window_t* bundle) {
 
 void gl_destroy_context(gl_render_window_t* bundle) {
     if (bundle == NULL) return;
+    if (g_kopper_upscale.context == bundle->context) {
+        /* GL names die with the context; never reuse them on a new one. */
+        memset(&g_kopper_upscale, 0, sizeof(g_kopper_upscale));
+    }
 
     /*
      * GLFW window destruction must release the EGLWindowSurface that owns the
@@ -1177,6 +1384,8 @@ void gl_swap_buffers() {
                    boundContext, currentBundle->context, boundSurface, currentBundle->surface);
             return;
         }
+        gl_kopper_upscale_logical_frame(g_EglDisplay, currentBundle);
+        droidbridge_kopper_present_scaled = 0;
         if (!eglSwapBuffers_p(g_EglDisplay, currentBundle->surface) && eglGetError_p() == EGL_BAD_SURFACE)
         {
             eglMakeCurrent_p(g_EglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

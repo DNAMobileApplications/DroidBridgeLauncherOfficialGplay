@@ -365,6 +365,33 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
     /** Shared in-game camera multiplier used by touch look and controller look. */
     private float touchCameraSensitivityMultiplier = 1f;
     private boolean virtualMouseMovedPastSlop;
+    /**
+     * Dual-screen trackpad: where the shared cursor (CallbackBridge) settled after the last
+     * trackpad touch, and whether the game grabbed or released the pointer since. A new touch
+     * picks the cursor up from the game only when something else really moved it (the game,
+     * a gamepad, a mouse); otherwise it continues from the trackpad's own position. The
+     * shared cursor alone was not enough: the game can report the trackpad's own position
+     * back in another scale, and the next touch then jumped the cursor up and to the left.
+     */
+    private boolean trackpadResyncNeeded = true;
+    private float trackpadSettledX = Float.NaN;
+    private float trackpadSettledY = Float.NaN;
+    /**
+     * True once a dual-screen control panel (the overlay on the other display) has been used
+     * as a trackpad, so the game screen keeps showing the cursor that trackpad moves even
+     * when the on-screen Virtual Mouse toggle is off.
+     */
+    private static volatile boolean dualScreenTrackpadInUse;
+    private boolean ownsDualScreenTrackpad;
+
+    public static boolean isDualScreenTrackpadInUse() {
+        return dualScreenTrackpadInUse;
+    }
+
+    private final Runnable trackpadSettleSampler = () -> {
+        trackpadSettledX = CallbackBridge.mouseX;
+        trackpadSettledY = CallbackBridge.mouseY;
+    };
 
     /** In-game hotbar touch routing. Keep this separate from camera/buttons. */
     private int hotbarPointerId = NO_POINTER_ID;
@@ -778,6 +805,20 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
     public void refreshRuntimeVisibilityPreferences() {
         refreshControllerAutoHideState();
         applyControlsVisualState();
+    }
+
+    /**
+     * Dual screen (Rust Craft / Horizon): the second screen holds the controls and the game
+     * screen shows none at all, not even the buttons a layout keeps while controls are hidden.
+     * The overlay still passes empty-screen touches to the game.
+     */
+    private boolean allControlsHidden;
+
+    public void setAllControlsHidden(boolean hidden) {
+        if (allControlsHidden == hidden) return;
+        allControlsHidden = hidden;
+        applyControlsVisualState();
+        postInvalidateOnAnimation();
     }
 
     public void setControlsVisible(boolean visible) {
@@ -1828,6 +1869,9 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
 
     @Override
     public void onGrabState(boolean isGrabbing) {
+        // (the game took or let go of the pointer: the trackpad's next touch starts from
+        // wherever the game put the cursor)
+        trackpadResyncNeeded = true;
         // Registration can invoke this immediately; later changes are dispatched
         // from CallbackBridge's frame callback. Keep every View mutation on this View.
         post(() -> applyMouseGrabState(isGrabbing, true));
@@ -8777,12 +8821,13 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         // GUIs. Touch-control buttons above already had first refusal; empty-space drags
         // now move the existing cursor relatively, while a quick tap clicks exactly where
         // that cursor is currently hovering instead of warping it to the finger position.
-        if (isCrossDisplayPassthroughTarget()
-                && ControlsPreferences.isVirtualMouseEnabled(getContext())) {
-            // Cross-display behaves like a relative trackpad only when the user
-            // explicitly enabled Virtual Mouse. With Virtual Mouse OFF, fall through
-            // to the absolute passthrough path below so the cursor lands under the
-            // finger immediately on the very first touch.
+        if (isCrossDisplayPassthroughTarget()) {
+            // The other screen is a trackpad whether or not Virtual Mouse is on. The old
+            // absolute path (Virtual Mouse off) mapped the finger onto a differently sized
+            // game screen, so every new touch warped the cursor somewhere else and clicked
+            // whatever was there.
+            dualScreenTrackpadInUse = true;
+            ownsDualScreenTrackpad = true;
             if (virtualMousePointerId == NO_POINTER_ID) {
                 startVirtualMousePointer(event, pointerIndex, pointerId, true);
                 return true;
@@ -9193,12 +9238,23 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         // other display. Reusing the stale cache would itself cause a jump as soon as a
         // new finger touches the control screen.
         if (syncFromRemoteCursor) {
+            // The cursor drawn on the game screen is the bridge cursor: always carry on from
+            // exactly there, whatever moved it since the last touch.
             syncVirtualMouseCursorFromBridge();
+            trackpadResyncNeeded = false;
+            removeCallbacks(trackpadSettleSampler);
         } else {
             ensureVirtualMouseCursorInBounds();
         }
         sendVirtualMouseCursorPosition();
         postInvalidateOnAnimation();
+    }
+
+    /** The shared cursor moved since the last trackpad touch settled (by the game, a gamepad...). */
+    private boolean trackpadCursorMovedElsewhere() {
+        if (Float.isNaN(trackpadSettledX) || Float.isNaN(trackpadSettledY)) return true;
+        return Math.abs(CallbackBridge.mouseX - trackpadSettledX) > 1f
+                || Math.abs(CallbackBridge.mouseY - trackpadSettledY) > 1f;
     }
 
     private void syncVirtualMouseCursorFromBridge() {
@@ -9217,6 +9273,10 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
             virtualCursorBridgeX = clamp(bridgeX, 0f, maxX);
             virtualCursorBridgeY = clamp(bridgeY, 0f, maxY);
             virtualCursorInitialized = true;
+            // The position just came from the game's own space; do not let a stale
+            // coordinate-space check recenter it before it is sent back.
+            lastVirtualCursorCoordinateWidth = resolveVirtualCursorCoordinateWidth();
+            lastVirtualCursorCoordinateHeight = resolveVirtualCursorCoordinateHeight();
         } catch (Throwable throwable) {
             Logging.e(TAG, "Unable to sync dual-screen cursor from Minecraft", throwable);
             resetVirtualMouseCursorToCenter(false);
@@ -9247,11 +9307,27 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
             virtualMouseMovedPastSlop = true;
         }
 
+        // Dual-screen trackpad: the cursor holds still until the finger really moves (past
+        // Android's touch slop), then follows it from there (not from where it came down, so
+        // it never jumps). A finger rolling as it lands no longer nudges the cursor off the
+        // menu button it was put on, so the tap that follows clicks that button.
+        boolean trackpad = isCrossDisplayPassthroughTarget();
+        if (trackpad && !virtualMouseMovedPastSlop) {
+            postInvalidateOnAnimation();
+            return;
+        }
+        if (trackpad && !virtualMouseTrackpadDragging) {
+            // First real move of this touch: start from where the cursor is drawn now, in
+            // case the game screen recentred it after the finger came down.
+            virtualMouseTrackpadDragging = true;
+            syncVirtualMouseCursorFromBridge();
+        }
+
         if (dx == 0f && dy == 0f) {
             postInvalidateOnAnimation();
             return;
         }
-        if (isCrossDisplayPassthroughTarget()) {
+        if (trackpad) {
             // Trackpad deltas are relative motion. Do not stretch X from the Thor's
             // 1240-wide lower panel to the 1920-wide upper panel; that conversion is
             // correct for ABSOLUTE GUI coordinates, but wrong for a trackpad and makes
@@ -9270,16 +9346,28 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
     }
 
     private void finishVirtualMousePointer(@NonNull MotionEvent event, int pointerIndex, boolean cancelled) {
-        if (pointerIndex >= 0 && pointerIndex < event.getPointerCount() && !cancelled) {
+        // Dual-screen trackpad: the lift's own position is not a move. As a finger leaves the
+        // panel its contact shrinks and the reported point slides, which used to throw the
+        // cursor off the button the player had just put it on.
+        if (pointerIndex >= 0 && pointerIndex < event.getPointerCount() && !cancelled
+                && !isCrossDisplayPassthroughTarget()) {
             dispatchActiveVirtualMousePointer(event);
         }
 
         if (!cancelled && !virtualMouseMovedPastSlop) {
             // Quick tap in fake-mouse mode clicks at the visible cursor, not at
             // the finger position. Use a normal Mouse Left button for click-hold.
+            if (isCrossDisplayPassthroughTarget()) syncVirtualMouseCursorFromBridge();
             sendVirtualMouseCursorPosition();
             sendLeftMouse(true);
             sendLeftMouse(false);
+        }
+
+        if (isCrossDisplayPassthroughTarget()) {
+            // where the shared cursor settles once the game has taken this touch's moves
+            removeCallbacks(trackpadSettleSampler);
+            postDelayed(trackpadSettleSampler, 250L);
+            postDelayed(trackpadSettleSampler, 750L);
         }
 
         cancelVirtualMousePointer();
@@ -9290,7 +9378,10 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         virtualMousePointerId = NO_POINTER_ID;
         virtualMouseDownX = virtualMouseDownY = virtualMouseLastX = virtualMouseLastY = 0f;
         virtualMouseMovedPastSlop = false;
+        virtualMouseTrackpadDragging = false;
     }
+
+    private boolean virtualMouseTrackpadDragging;
 
     private void startCameraPointer(@NonNull MotionEvent event, int pointerIndex, int pointerId) {
         if (pointerIndex < 0 || pointerIndex >= event.getPointerCount()) return;
@@ -9739,6 +9830,13 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
             lastVirtualCursorCoordinateWidth = coordinateWidth;
             lastVirtualCursorCoordinateHeight = coordinateHeight;
 
+            // Dual-screen trackpad: the cursor lives on the other screen. A layout pass on
+            // this panel only resets the remembered size; keep the cursor where it is.
+            if (coordinateSpaceChanged && virtualCursorInitialized
+                    && maxX > 0f && maxY > 0f
+                    && isCrossDisplayPassthroughTarget()) {
+                coordinateSpaceChanged = false;
+            }
             if (!virtualCursorInitialized
                     || coordinateSpaceChanged
                     || Float.isNaN(virtualCursorBridgeX)
@@ -9961,7 +10059,7 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         // In particular, the GUI/show-hide control may stay visible when its touch-layout
         // setting says so. Controller auto-hide is the stronger override and hides all
         // touch controls while a controller is attached.
-        if (controllerAutoHidden) return false;
+        if (controllerAutoHidden || allControlsHidden) return false;
 
         if (!isControlAllowedByMinecraftState(data, grabbed)) return false;
 
@@ -10759,6 +10857,10 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
 
     @Override
     protected void onDetachedFromWindow() {
+        if (ownsDualScreenTrackpad) {
+            ownsDualScreenTrackpad = false;
+            dualScreenTrackpadInUse = false;
+        }
         if (grabListenerRegistered) {
             CallbackBridge.removeGrabListener(this);
             grabListenerRegistered = false;

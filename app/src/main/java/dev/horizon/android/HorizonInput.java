@@ -93,6 +93,18 @@ public final class HorizonInput {
     }
 
     /**
+     * DroidBridge's Resolution Scale changed while playing (percent of the game's window): the
+     * engine draws that share and works its GUI scale out from it. Ignored by an engine built
+     * before this.
+     */
+    public static void setRenderScale(int percent) {
+        try {
+            nativeSetRenderScale(Math.max(25, Math.min(100, percent)));
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    /**
      * DroidBridge's hardware mouse DPI scale (1.0 = 100%): the engine multiplies a captured real
      * mouse's camera motion (gameplay) by it. Menus use setMenuMouseScale. Ignored by an engine
      * built before this.
@@ -221,6 +233,7 @@ public final class HorizonInput {
     private static native void nativeSetMenuMouseCapture(boolean enabled, float x, float y);
     private static native long nativeMenuCursor();
     private static native void nativeSetMouseScale(float scale);
+    private static native void nativeSetRenderScale(int percent);
     private static native void nativeSetMenuMouseScale(float scale);
     private static native void nativeSetMenuMouseClicksToHost(boolean enabled);
     private static native void nativeSetKeyRepeat(boolean enabled);

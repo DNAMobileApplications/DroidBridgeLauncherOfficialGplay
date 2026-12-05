@@ -381,7 +381,9 @@ public final class GameCursorOverlay extends View {
         // The controller cursor must still show when a controller is attached;
         // some Android handhelds expose controller hardware with pointer-ish
         // sources, so do not let physicalPointerConnected hide controller mode.
-        boolean showTouchVirtualCursor = ControlsPreferences.isVirtualMouseEnabled(getContext())
+        boolean showTouchVirtualCursor = (ControlsPreferences.isVirtualMouseEnabled(getContext())
+                || ca.dnamobile.droidbridgelauncher.controls.TouchControlsOverlay
+                        .isDualScreenTrackpadInUse())
                 && menuMode
                 && !physicalPointerConnected;
         boolean showControllerMenuCursor = mappingStore.isShowCursorOverlay()

@@ -151,6 +151,22 @@ public final class DualScreenController implements DisplayManager.DisplayListene
      * Returns the actual live bottom-screen TouchControlsOverlay so the in-game editor can
      * edit/preview the correct display instead of receiving GameActivity's null overlay.
      */
+    /**
+     * The second screen's windows (the controls deck or the game Presentation, whichever are
+     * showing), for opening the in-game settings menu on their display.
+     */
+    @NonNull
+    public View[] getMenuHostViews() {
+        return new View[]{decorOf(controlsPresentation), decorOf(gamePresentation)};
+    }
+
+    @Nullable
+    private static View decorOf(@Nullable android.app.Presentation presentation) {
+        if (presentation == null || !presentation.isShowing()) return null;
+        android.view.Window window = presentation.getWindow();
+        return window == null ? null : window.peekDecorView();
+    }
+
     @Nullable
     public TouchControlsOverlay getEditableTouchControlsOverlay() {
         if (localTouchControlsOverlay != null && localTouchControlsOverlay.isAttachedToWindow()) {

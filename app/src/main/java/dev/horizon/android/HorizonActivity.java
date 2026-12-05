@@ -41,6 +41,7 @@ import java.io.File;
 
 import androidx.annotation.Keep;
 
+import ca.dnamobile.droidbridgelauncher.dualscreen.EngineDualScreen;
 import ca.dnamobile.droidbridgelauncher.engine.EngineWindowLayout;
 import ca.dnamobile.droidbridgelauncher.engine.horizon.HorizonControlsHost;
 
@@ -103,6 +104,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeDocumentResult(int request, int result, String uri);
 
     private HorizonControlsHost controls;
+    /** The HUD on a second screen (DroidBridge's Dual Screen Support), or null. */
+    private EngineDualScreen dualScreen;
     private volatile boolean quitting;
 
     /** The picture-in-picture window's close button (Android 13 on). */
@@ -162,6 +165,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
         lockDir.mkdirs();
         setEnv(ENV_LOCK_DIR, lockDir.getAbsolutePath());
         setEnv(ENV_RENDERER, extra(intent, EXTRA_RENDERER));
+        // DroidBridge's game resolution: the window's box (EngineWindowLayout) and the render
+        // scale of it, which Horizon folds into its own Client resolution
+        EngineWindowLayout.readResolution(intent);
+        setEnv(EngineWindowLayout.ENV_RENDER_SCALE,
+                String.valueOf(EngineWindowLayout.renderScalePercent(this)));
         String vulkanDriver = prepareVulkanDriver(intent);
 
         // Load Horizon only after every host handoff variable is in place. Some native/global
@@ -184,6 +192,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     vulkanDriver);
             controls.attach();
         }
+        // Dual Screen Support on and a second display: DroidBridge's dual-screen HUD deck (the
+        // Java engine's, with its layouts and touch controls) on it, fed by the engine
+        dualScreen = EngineDualScreen.attachIfEnabled(this, controls,
+                gameDir == null ? null : new File(gameDir));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             try {
                 registerReceiver(pictureInPictureCloseReceiver,
@@ -381,11 +393,13 @@ public final class HorizonActivity extends android.app.NativeActivity {
         EngineWindowLayout.applyOrientation(this);
         EngineWindowLayout.applyWindowSize(this);
         if (controls != null) controls.onResume();
+        if (dualScreen != null) dualScreen.onResume();
     }
 
     @Override
     protected void onPause() {
         if (controls != null) controls.onPause();
+        if (dualScreen != null) dualScreen.onPause();
         super.onPause();
     }
 
@@ -457,6 +471,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
         if (controls != null) {
             controls.destroy();
             controls = null;
+        }
+        if (dualScreen != null) {
+            dualScreen.destroy();
+            dualScreen = null;
         }
         super.onDestroy();
         // Match Horizon's own Android host. If Android permanently finishes the native

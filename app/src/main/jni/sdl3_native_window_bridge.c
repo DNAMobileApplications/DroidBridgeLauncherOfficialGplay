@@ -858,6 +858,12 @@ static int db_direct_mesa_apply_swap_interval(int interval,
 static SDL_Window *g_cleanroom_sdl_window = NULL;
 static void *g_cleanroom_sdl_context = NULL;
 static int g_logged_cleanroom_context_capture = 0;
+/* Last GL context/window produced by DroidBridge's SDL_GL_CreateContext hook.
+ * Process-global (unlike the thread-local wrapped cache) so the Cleanroom
+ * legacy facade can adopt it when SDL_GL_GetCurrentContext() reports none. */
+static SDL_Window *g_last_created_sdl_window = NULL;
+static void *g_last_created_sdl_context = NULL;
+static int g_logged_cleanroom_context_rebind = 0;
 static int g_logged_cleanroom_context_restore = 0;
 static int g_logged_cleanroom_swap = 0;
 
@@ -873,6 +879,40 @@ void *droidbridge_sdl3_get_current_gl_context(void) {
 
     void *context = get_context != NULL ? get_context() : NULL;
     SDL_Window *window = get_window != NULL ? get_window() : NULL;
+
+    /*
+     * Renderers such as direct Freedreno create the SDL context through this
+     * bridge's SDL_GL_CreateContext hook, but other startup code (the LWJGL
+     * OpenGL proxy probing NativeGLFW on the same window) can leave SDL with no
+     * current context by the time droidbridgeInit() asks. Krypton/GL4ES never hit
+     * this. Rather than falling back to the legacy GLBridge (which tries a second
+     * EGL surface on SDL's window and fails with EGL_BAD_NATIVE_WINDOW), re-bind
+     * the context this bridge created and adopt it.
+     */
+    if (context == NULL && g_cleanroom_sdl_context == NULL
+            && g_last_created_sdl_context != NULL
+            && g_last_created_sdl_window != NULL) {
+        db_sdl_gl_make_current_fn make_current = NULL;
+        pthread_mutex_lock(&g_sdl_gl_mutex);
+        make_current = g_real_sdl_gl_make_current;
+        pthread_mutex_unlock(&g_sdl_gl_mutex);
+        bool rebound = make_current != NULL
+                && make_current(g_last_created_sdl_window, g_last_created_sdl_context);
+        if (!g_logged_cleanroom_context_rebind) {
+            g_logged_cleanroom_context_rebind = 1;
+            db_log("Cleanroom SDL reported no current GL context; re-bind of bridge-created context=%p window=%p %s",
+                   g_last_created_sdl_context,
+                   g_last_created_sdl_window,
+                   rebound ? "succeeded" : "FAILED");
+        }
+        if (rebound) {
+            context = get_context != NULL ? get_context() : NULL;
+            window = get_window != NULL ? get_window() : NULL;
+            if (context == NULL) context = g_last_created_sdl_context;
+            if (window == NULL) window = g_last_created_sdl_window;
+        }
+    }
+
     if (context != NULL) g_cleanroom_sdl_context = context;
     if (window != NULL) g_cleanroom_sdl_window = window;
 
@@ -1742,6 +1782,10 @@ static void *db_sdl3_gl_create_context(SDL_Window *window) {
     }
 
     void *context = real(window);
+    if (context != NULL) {
+        g_last_created_sdl_window = window;
+        g_last_created_sdl_context = context;
+    }
     if (canonical && context != NULL) {
         pthread_mutex_lock(&g_canonical_gl_mutex);
         if (g_canonical_gl_context == NULL) {
