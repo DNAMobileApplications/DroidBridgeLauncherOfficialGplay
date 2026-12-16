@@ -76,7 +76,7 @@ public class MinecraftGLSurface extends FrameLayout implements GrabListener {
     private View renderView;
     private TextureView textureView;
     private SurfaceView nativeSurfaceView;
-    private Surface textureSurface;
+    private volatile Surface textureSurface;
     @Nullable private SurfaceTexture retainedSdlSurfaceTexture;
     private boolean retainedSdlSurfaceTextureDetached;
     private long lastSdlHardwareCursorLogUptimeMs;
@@ -3962,6 +3962,8 @@ public class MinecraftGLSurface extends FrameLayout implements GrabListener {
     }
 
     private void markHardwarePointerInputMode(@Nullable MotionEvent event) {
+        // Two-screen crafting menu: a real mouse on the game screen steps the recipe panel aside.
+        if (event != null) ca.dnamobile.droidbridgelauncher.dualscreen.DualScreenCraftMenuView.noteRealMouse(event);
         boolean firstHardwarePointerEvent = !hardwarePointerInputMode;
         hardwarePointerInputMode = true;
         lastHardwarePointerEventNanos = System.nanoTime();
@@ -4600,8 +4602,16 @@ public class MinecraftGLSurface extends FrameLayout implements GrabListener {
     }
 
     /**
-     * Copies only Minecraft's render layer into {@code bitmap}. Touch controls, floating launcher
-     * buttons, dialogs and other GameActivity overlays are deliberately outside this source.
+     * Copies only Minecraft's render layer into {@code bitmap}, scaled to the bitmap's size.
+     * Touch controls, floating launcher buttons, dialogs and other GameActivity overlays are
+     * deliberately outside this source.
+     *
+     * <p>Safe to call from any thread (the recording pump calls it from its own thread). v2:
+     * the TextureView path now PixelCopies the game's own producer Surface asynchronously. v1
+     * called TextureView.getBitmap() on the main thread for every recorded frame, which is the
+     * same thread that puts TextureView frames on screen and delivers input, so long recordings
+     * made the game unplayable. getBitmap() is kept only as a fallback if the device refuses the
+     * Surface copy.
      */
     public boolean requestRecordingFrame(
             @NonNull Bitmap bitmap,
@@ -4609,36 +4619,51 @@ public class MinecraftGLSurface extends FrameLayout implements GrabListener {
             @NonNull RecordingFrameCallback callback
     ) {
         TextureView liveTexture = textureView;
-        if (liveTexture != null && liveTexture.isAvailable()) {
-            if (bitmap.getWidth() != liveTexture.getWidth()
-                    || bitmap.getHeight() != liveTexture.getHeight()) {
-                callback.onFrameReady(false);
-                return false;
+        if (liveTexture != null) {
+            Surface producer = textureSurface;
+            if (!recordingSurfaceCopyUnsupported
+                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                    && producer != null
+                    && producer.isValid()) {
+                try {
+                    PixelCopy.request(producer, bitmap, result -> {
+                        boolean ok = result == PixelCopy.SUCCESS;
+                        if (ok) {
+                            recordingSurfaceCopyWorked = true;
+                            recordingSurfaceCopyFailures = 0;
+                        } else if (!recordingSurfaceCopyWorked
+                                && ++recordingSurfaceCopyFailures >= 3) {
+                            recordingSurfaceCopyUnsupported = true;
+                            LauncherLogManager.append(
+                                    "DroidBridgeRecordingPump: TextureView producer PixelCopy"
+                                            + " unsupported (result=" + result
+                                            + "); falling back to TextureView.getBitmap");
+                        }
+                        callback.onFrameReady(ok);
+                    }, callbackHandler);
+                    return true;
+                } catch (Throwable throwable) {
+                    if (!recordingSurfaceCopyWorked) {
+                        recordingSurfaceCopyUnsupported = true;
+                        Log.w("MinecraftGLSurface",
+                                "TextureView producer PixelCopy unavailable", throwable);
+                    } else {
+                        callback.onFrameReady(false);
+                        return false;
+                    }
+                }
             }
-            try {
-                Bitmap result = liveTexture.getBitmap(bitmap);
-                callback.onFrameReady(result != null);
-                return result != null;
-            } catch (Throwable throwable) {
-                Log.w("MinecraftGLSurface", "TextureView recording frame copy failed", throwable);
-                callback.onFrameReady(false);
-                return false;
-            }
+            return requestTextureViewBitmapOnMainThread(
+                    liveTexture, bitmap, callbackHandler, callback);
         }
 
         SurfaceView liveSurface = nativeSurfaceView;
-        if (liveSurface != null
-                && liveSurface.getHolder() != null
-                && liveSurface.getHolder().getSurface() != null
-                && liveSurface.getHolder().getSurface().isValid()) {
-            if (bitmap.getWidth() != liveSurface.getWidth()
-                    || bitmap.getHeight() != liveSurface.getHeight()) {
-                callback.onFrameReady(false);
-                return false;
-            }
+        SurfaceHolder holder = liveSurface == null ? null : liveSurface.getHolder();
+        Surface surface = holder == null ? null : holder.getSurface();
+        if (surface != null && surface.isValid() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 PixelCopy.request(
-                        liveSurface,
+                        surface,
                         bitmap,
                         result -> callback.onFrameReady(result == PixelCopy.SUCCESS),
                         callbackHandler
@@ -4653,6 +4678,44 @@ public class MinecraftGLSurface extends FrameLayout implements GrabListener {
 
         callback.onFrameReady(false);
         return false;
+    }
+
+    private volatile boolean recordingSurfaceCopyUnsupported;
+    private volatile boolean recordingSurfaceCopyWorked;
+    private volatile int recordingSurfaceCopyFailures;
+
+    /** Fallback only: TextureView.getBitmap() must run on the UI thread. */
+    private boolean requestTextureViewBitmapOnMainThread(
+            @NonNull TextureView liveTexture,
+            @NonNull Bitmap bitmap,
+            @NonNull Handler callbackHandler,
+            @NonNull RecordingFrameCallback callback
+    ) {
+        Runnable copy = () -> {
+            boolean ok = false;
+            try {
+                if (liveTexture.isAvailable()) {
+                    ok = liveTexture.getBitmap(bitmap) != null;
+                }
+            } catch (Throwable throwable) {
+                Log.w("MinecraftGLSurface", "TextureView recording frame copy failed", throwable);
+            }
+            final boolean result = ok;
+            if (callbackHandler.getLooper() == Looper.myLooper()) {
+                callback.onFrameReady(result);
+            } else {
+                callbackHandler.post(() -> callback.onFrameReady(result));
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            copy.run();
+            return true;
+        }
+        if (!liveTexture.post(copy)) {
+            callback.onFrameReady(false);
+            return false;
+        }
+        return true;
     }
 
     /**

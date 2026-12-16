@@ -632,12 +632,22 @@ static unsigned int db_krypton_gl_create_program_guard(void) {
     return program;
 }
 
+static int db_is_mobileglues_renderer(void);
+
 static int db_disable_persistent_mapping(void) {
     /*
      * MobileGlues/Krypton use DroidBridge's mutable-buffer compatibility path.
      * LTW has its own coherent dynamic-storage implementation and must retain
      * buffer_storage on Minecraft 26+, matching its working Android profile.
+     *
+     * MobileGlues keeps buffer_storage too when the user opted in (Settings >
+     * MobileGlues Persistent Buffers): MobileGlues forwards glBufferStorage to
+     * the driver's own glBufferStorageEXT. Checked first so a stale generic
+     * flag cannot override the user's choice.
      */
+    if (db_truthy("DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS") && db_is_mobileglues_renderer()) {
+        return 0;
+    }
     if (db_truthy("DROIDBRIDGE_SDL3_DISABLE_PERSISTENT_MAPPING")) return 1;
     return db_compat_enabled() && !db_is_ltw_renderer() && !db_is_mobilegl_renderer();
 }

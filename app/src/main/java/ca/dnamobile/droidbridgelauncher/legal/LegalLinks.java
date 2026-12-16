@@ -25,7 +25,8 @@ public final class LegalLinks {
     public static final String MINECRAFT_EULA_URL = "https://www.minecraft.net/en-us/eula";
 
     /** Fill these once the public pages exist. Empty values keep the settings buttons disabled. */
-    public static final String DROIDBRIDGE_PRIVACY_POLICY_URL = "https://dnamobilegaming.com/privacy";
+    /** Hosted on the DNA Mobile Applications website (C:\\DNAMobileWebsite, public/privacy/droidbridge/). */
+    public static final String DROIDBRIDGE_PRIVACY_POLICY_URL = "https://dna-mobile-applications.web.app/privacy/droidbridge/";
     public static final String DROIDBRIDGE_TERMS_URL = "https://www.dnamobilegaming.com/terms";
     public static final String DROIDBRIDGE_LICENSING = "https://www.dnamobilegaming.com/license";
     private LegalLinks() {

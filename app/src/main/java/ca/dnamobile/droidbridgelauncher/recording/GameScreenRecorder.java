@@ -67,6 +67,14 @@ public final class GameScreenRecorder {
     private static final int AUDIO_BITRATE = 192_000;
     private static final int PCM_BYTES_PER_FRAME = AUDIO_CHANNEL_COUNT * 2;
     private static final long CODEC_TIMEOUT_US = 10_000L;
+    /**
+     * Some hardware H.264 encoders (seen on the AYN Odin 3, c2.qti.avc.encoder) stop producing
+     * output after exactly 65,536 input frames. Every recording that ran that long ended with
+     * videoSamples=65536, after which the encoder's input surface filled up and the app's
+     * RenderThread jammed (lag, then a crash). The recorder hands off to a fresh encoder well
+     * before that, writing into the same MP4 track.
+     */
+    private static final long VIDEO_ROLLOVER_FRAMES = 60_000L;
 
     public interface Listener {
         void onProjectionStoppedUnexpectedly();
@@ -86,11 +94,18 @@ public final class GameScreenRecorder {
 
     @Nullable private MediaProjection mediaProjection;
     @Nullable private VirtualDisplay virtualDisplay;
-    private boolean cleanFrameCaptureActive;
-    private long cleanFrameCaptureSessionId;
-    @Nullable private MediaCodec videoEncoder;
+    private volatile boolean cleanFrameCaptureActive;
+    private volatile long cleanFrameCaptureSessionId;
+    @Nullable private volatile MediaCodec videoEncoder;
     @Nullable private MediaCodec audioEncoder;
-    @Nullable private Surface videoInputSurface;
+    @Nullable private volatile Surface videoInputSurface;
+    @Nullable private MediaFormat videoConfigFormat;
+    @Nullable private volatile MediaCodec pendingVideoEncoder;
+    @Nullable private volatile Surface pendingVideoSurface;
+    private final AtomicBoolean videoRolloverInProgress = new AtomicBoolean(false);
+    private volatile boolean videoRolloverDisabled;
+    private long currentEncoderVideoFrames;
+    private int videoEncoderGeneration = 1;
     @Nullable private AudioRecord gameAudioRecord;
     @Nullable private AudioRecord microphoneAudioRecord;
     @Nullable private MediaMuxer muxer;
@@ -197,8 +212,7 @@ public final class GameScreenRecorder {
                         videoInputSurface,
                         width,
                         height,
-                        RecordingPreferences.isVideoConfigurationExplicit(context)
-                                ? frameRate : Math.min(30, frameRate),
+                        cleanFrameRate(),
                         cleanFrameCaptureSessionId
                 );
                 cleanFrameCaptureActive = cleanResult.success;
@@ -298,6 +312,14 @@ public final class GameScreenRecorder {
                     Logging.i(TAG, "Unable to signal video EOS: " + throwable.getMessage());
                 }
             }
+            MediaCodec pendingVideo = pendingVideoEncoder;
+            if (pendingVideo != null) {
+                try {
+                    pendingVideo.signalEndOfInputStream();
+                } catch (Throwable throwable) {
+                    Logging.i(TAG, "Unable to signal rollover video EOS: " + throwable.getMessage());
+                }
+            }
 
             Thread audioWorker = audioThread;
             if (audioWorker != null && audioWorker != Thread.currentThread()) {
@@ -392,6 +414,7 @@ public final class GameScreenRecorder {
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, VIDEO_IFRAME_INTERVAL_SEC);
             RecordingDiagnostics.logVideoCodec(
                     "primary", codec, format, width, height, frameRate, videoBitrate);
+            videoConfigFormat = new MediaFormat(format);
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             videoInputSurface = codec.createInputSurface();
             codec.start();
@@ -694,9 +717,8 @@ public final class GameScreenRecorder {
     }
 
     private void drainEncoders() {
-        MediaCodec video = videoEncoder;
         MediaCodec audio = audioEncoder;
-        if (video == null || audio == null) return;
+        if (videoEncoder == null || audio == null) return;
 
         MediaCodec.BufferInfo videoInfo = new MediaCodec.BufferInfo();
         MediaCodec.BufferInfo audioInfo = new MediaCodec.BufferInfo();
@@ -706,9 +728,22 @@ public final class GameScreenRecorder {
         while (!forceDrainExit && (!videoDone || !audioDone)) {
             boolean progressed = false;
             if (!videoDone) {
-                DrainStatus status = drainOne(video, true, videoInfo);
-                progressed |= status.progressed;
-                videoDone = status.eos;
+                MediaCodec video = videoEncoder;
+                if (video == null) {
+                    videoDone = true;
+                } else {
+                    DrainStatus status = drainOne(video, true, videoInfo);
+                    progressed |= status.progressed;
+                    if (status.eos) {
+                        MediaCodec next = pendingVideoEncoder;
+                        if (next != null) {
+                            completeVideoRollover(video, next);
+                            progressed = true;
+                        } else {
+                            videoDone = true;
+                        }
+                    }
+                }
             }
             if (!audioDone) {
                 DrainStatus status = drainOne(audio, false, audioInfo);
@@ -750,6 +785,10 @@ public final class GameScreenRecorder {
             if (activeMuxer == null) return new DrainStatus(true, false);
             try {
                 if (video) {
+                    if (videoTrack >= 0 && videoEncoderGeneration > 1) {
+                        logRolloverFormat(format);
+                        return new DrainStatus(true, false);
+                    }
                     if (videoTrack >= 0) throw new IllegalStateException("Video format changed twice.");
                     videoTrack = activeMuxer.addTrack(format);
                 } else {
@@ -793,6 +832,8 @@ public final class GameScreenRecorder {
                             wroteVideoSample = true;
                             videoSampleCount++;
                             videoEncodedBytes += Math.max(0, info.size);
+                            currentEncoderVideoFrames++;
+                            maybeStartVideoRollover();
                         } else {
                             wroteAudioSample = true;
                             audioSampleCount++;
@@ -887,6 +928,17 @@ public final class GameScreenRecorder {
 
         releaseCodec(videoEncoder);
         videoEncoder = null;
+        MediaCodec pendingVideo = pendingVideoEncoder;
+        pendingVideoEncoder = null;
+        releaseCodec(pendingVideo);
+        Surface pendingSurface = pendingVideoSurface;
+        pendingVideoSurface = null;
+        if (pendingSurface != null) {
+            try {
+                pendingSurface.release();
+            } catch (Throwable ignored) {
+            }
+        }
         releaseCodec(audioEncoder);
         audioEncoder = null;
 
@@ -965,6 +1017,145 @@ public final class GameScreenRecorder {
         } catch (Throwable throwable) {
             Logging.e(TAG, "Unable to finalize recording output", throwable);
         }
+    }
+
+    private int cleanFrameRate() {
+        return RecordingPreferences.isVideoConfigurationExplicit(context)
+                ? frameRate : Math.min(30, frameRate);
+    }
+
+    /** Drain thread. Starts the hand-off to a fresh encoder once this one nears its limit. */
+    private void maybeStartVideoRollover() {
+        if (currentEncoderVideoFrames < VIDEO_ROLLOVER_FRAMES) return;
+        if (videoRolloverDisabled || stopping.get() || forceDrainExit) return;
+        if (!videoRolloverInProgress.compareAndSet(false, true)) return;
+        Thread worker = new Thread(this::prepareVideoRollover, "DroidBridgeRecordingRollover");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    /**
+     * Rollover thread: builds the next encoder, moves the frame source onto its surface, then
+     * ends the current encoder's input. The drain thread finishes the old encoder's last frames
+     * and switches to the new one when the old one reports end of stream.
+     */
+    private void prepareVideoRollover() {
+        MediaCodec current = videoEncoder;
+        MediaFormat configFormat = videoConfigFormat;
+        MediaCodec next = null;
+        Surface nextSurface = null;
+        boolean sourceMoved = false;
+        try {
+            if (current == null || configFormat == null) {
+                throw new IllegalStateException("No active video encoder to roll over");
+            }
+            String codecName = current.getName();
+            next = MediaCodec.createByCodecName(codecName);
+            next.configure(new MediaFormat(configFormat), null, null,
+                    MediaCodec.CONFIGURE_FLAG_ENCODE);
+            nextSurface = next.createInputSurface();
+            next.start();
+            if (stopping.get()) throw new IllegalStateException("Recording is stopping");
+
+            sourceMoved = moveVideoSourceTo(nextSurface);
+            if (!sourceMoved) throw new IllegalStateException("Could not move the video source");
+
+            pendingVideoSurface = nextSurface;
+            pendingVideoEncoder = next;
+            current.signalEndOfInputStream();
+            Logging.i(TAG, "Video encoder rollover #" + videoEncoderGeneration
+                    + " started after " + currentEncoderVideoFrames + " frames (total "
+                    + videoSampleCount + ") codec=" + codecName
+                    + " source=" + (cleanFrameCaptureActive ? "minecraft-render-only" : "media-projection"));
+        } catch (Throwable throwable) {
+            Logging.e(TAG, "Video encoder rollover failed; continuing on the current encoder",
+                    throwable);
+            videoRolloverDisabled = true;
+            if (!sourceMoved) {
+                pendingVideoEncoder = null;
+                pendingVideoSurface = null;
+                releaseCodec(next);
+                if (nextSurface != null) {
+                    try {
+                        nextSurface.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                videoRolloverInProgress.set(false);
+            }
+        }
+    }
+
+    /** Rollover thread: points the live frame source at {@code surface}. */
+    private boolean moveVideoSourceTo(@NonNull Surface surface) {
+        if (cleanFrameCaptureActive) {
+            long previousSession = cleanFrameCaptureSessionId;
+            long nextSession = SystemClock.elapsedRealtimeNanos();
+            RecordingFrameBridge.AttachResult result = RecordingFrameBridge.requestAttach(
+                    context, surface, width, height, cleanFrameRate(), nextSession);
+            if (result.success) {
+                cleanFrameCaptureSessionId = nextSession;
+                return true;
+            }
+            // The game side drops its old pump when it receives an attach, so fall back to
+            // mirroring rather than leaving the recording without frames.
+            Logging.i(TAG, "Clean frame source did not move to the new encoder ("
+                    + result.message + "); switching to media-projection video");
+            if (previousSession != 0L) {
+                RecordingFrameBridge.sendDetach(context, previousSession);
+            }
+            RecordingFrameBridge.sendDetach(context, nextSession);
+            cleanFrameCaptureActive = false;
+            cleanFrameCaptureSessionId = 0L;
+        }
+
+        VirtualDisplay display = virtualDisplay;
+        if (display != null) {
+            display.setSurface(surface);
+            return true;
+        }
+        MediaProjection projection = mediaProjection;
+        if (projection == null) return false;
+        virtualDisplay = projection.createVirtualDisplay(
+                "DroidBridge Minecraft Recording",
+                width,
+                height,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                surface,
+                null,
+                null
+        );
+        return virtualDisplay != null;
+    }
+
+    /** Drain thread: the old encoder has delivered its last frame; continue on the new one. */
+    private void completeVideoRollover(@NonNull MediaCodec finished, @NonNull MediaCodec next) {
+        Surface finishedSurface = videoInputSurface;
+        videoInputSurface = pendingVideoSurface;
+        videoEncoder = next;
+        pendingVideoEncoder = null;
+        pendingVideoSurface = null;
+        long framesOnFinished = currentEncoderVideoFrames;
+        currentEncoderVideoFrames = 0L;
+        videoEncoderGeneration++;
+        releaseCodec(finished);
+        if (finishedSurface != null) {
+            try {
+                finishedSurface.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        videoRolloverInProgress.set(false);
+        Logging.i(TAG, "Video encoder rollover complete: encoder #" + videoEncoderGeneration
+                + " now active (previous encoder wrote " + framesOnFinished + " frames, total "
+                + videoSampleCount + ")");
+    }
+
+    private void logRolloverFormat(@NonNull MediaFormat format) {
+        MediaFormat original = videoConfigFormat;
+        Logging.i(TAG, "Rollover encoder #" + videoEncoderGeneration + " output format="
+                + format + (original == null ? "" : " configured=" + original));
     }
 
     private static void releaseCodec(@Nullable MediaCodec codec) {

@@ -2059,6 +2059,7 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
 
         setupSustainedPerformanceSettings();
         setupPerformanceLoggerSettings();
+        setupMobileGluesPersistentBufferSettings();
         setupHighRefreshRateSettings();
         setupGameDisplaySettings();
     }
@@ -2110,6 +2111,22 @@ public final class LauncherSettingsActivity extends ControllerNavigationActivity
                     isChecked
                             ? R.string.settings_performance_logger_enabled_toast
                             : R.string.settings_performance_logger_disabled_toast,
+                    Toast.LENGTH_SHORT
+            ).show();
+        });
+    }
+
+    private void setupMobileGluesPersistentBufferSettings() {
+        boolean enabled = LauncherPreferences.isMobileGluesPersistentBuffersEnabled(this);
+        binding.switchMobileGluesPersistentBuffers.setOnCheckedChangeListener(null);
+        binding.switchMobileGluesPersistentBuffers.setChecked(enabled);
+        binding.switchMobileGluesPersistentBuffers.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            LauncherPreferences.setMobileGluesPersistentBuffersEnabled(this, isChecked);
+            Toast.makeText(
+                    this,
+                    isChecked
+                            ? R.string.settings_mobileglues_persistent_buffers_enabled_toast
+                            : R.string.settings_mobileglues_persistent_buffers_disabled_toast,
                     Toast.LENGTH_SHORT
             ).show();
         });

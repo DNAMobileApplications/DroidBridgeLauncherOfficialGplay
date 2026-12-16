@@ -334,8 +334,7 @@ public class DroidBridgeLaunchActivity extends ControllerNavigationActivity {
 
     private void maybeShowRequiredLegalAcceptanceDialog() {
         if (LegalConsentStore.hasAcceptedCurrentTerms(this)) {
-            maybeShowNotificationPermissionLaunchPrompt();
-            LauncherUpdateDialogs.checkOnStartup(this);
+            showSupportThenStartupPrompts();
             return;
         }
 
@@ -356,12 +355,23 @@ public class DroidBridgeLaunchActivity extends ControllerNavigationActivity {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
                 LegalConsentStore.markCurrentTermsAccepted(this);
                 dialog.dismiss();
-                maybeShowNotificationPermissionLaunchPrompt();
-                LauncherUpdateDialogs.checkOnStartup(this);
+                showSupportThenStartupPrompts();
             });
         });
 
         dialog.show();
+    }
+
+    /**
+     * The thank-you / support dialog, once per app start, then the notification
+     * prompt and update check, so the startup dialogs come one at a time.
+     */
+    private void showSupportThenStartupPrompts() {
+        ca.dnamobile.droidbridgelauncher.support.SupportLaunchDialog.showOnLaunch(this, () -> {
+            if (isFinishing() || isDestroyed()) return;
+            maybeShowNotificationPermissionLaunchPrompt();
+            LauncherUpdateDialogs.checkOnStartup(this);
+        });
     }
 
     private void setupAccountUi() {
@@ -406,6 +416,9 @@ public class DroidBridgeLaunchActivity extends ControllerNavigationActivity {
         if (binding == null || binding.imageMainPlayerHead == null) return;
         ensureMainPlayerHeadBesideShareLogs();
         binding.imageMainPlayerHead.setOnClickListener(view -> startActivity(new Intent(this, LauncherSettingsActivity.class)));
+        // The heart in the top bar: the same support dialog shown at launch.
+        binding.buttonSupportDeveloper.setOnClickListener(view ->
+                ca.dnamobile.droidbridgelauncher.support.SupportLaunchDialog.show(this, null));
     }
     private void ensureMainPlayerHeadBesideShareLogs() {
         if (binding == null || binding.imageMainPlayerHead == null || binding.buttonShareLatestLog == null) return;

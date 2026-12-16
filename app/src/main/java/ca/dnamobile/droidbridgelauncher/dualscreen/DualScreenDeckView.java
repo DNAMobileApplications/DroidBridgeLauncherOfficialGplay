@@ -123,7 +123,11 @@ final class DualScreenDeckView extends FrameLayout implements DualScreenLiveBrid
 
         LegacyImageButtonView inventory = new LegacyImageButtonView(context, R.drawable.inventory_button);
         inventory.setContentDescription("Open Minecraft inventory");
-        inventory.setOnClickListener(view -> sendMinecraftKeyTap(LwjglGlfwKeycode.GLFW_KEY_E));
+        inventory.setOnClickListener(view -> {
+            // Chest button: the two-screen crafting menu opens straight on its Inventory tab.
+            DualScreenCraftMenuView.openNextOnInventoryTab();
+            sendMinecraftKeyTap(LwjglGlfwKeycode.GLFW_KEY_E);
+        });
         inventory.setVisibility(GONE);
         addView(inventory, new LayoutParams(dp(context, 96), dp(context, 48)));
         inventoryButton = inventory;

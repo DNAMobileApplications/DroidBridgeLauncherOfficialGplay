@@ -144,6 +144,9 @@ public final class TouchKeyboardHelper {
         WeakReference<View> reference = dualScreenImeHost;
         View host = reference == null ? null : reference.get();
         if (host == null || !host.isAttachedToWindow()) return null;
+        // With dual-screen support turned off, the keyboard always behaves as single
+        // screen, even if a deck view is still attached somewhere.
+        if (!LauncherPreferences.isDualScreenSupportEnabled(host.getContext())) return null;
         return host;
     }
 

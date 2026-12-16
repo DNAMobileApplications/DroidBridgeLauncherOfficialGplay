@@ -153,6 +153,7 @@ Available device storage: %1$s</string>
     <string name="settings_privacy_policy_summary">Legal links for Minecraft usage terms, DroidBridge privacy information, and DroidBridge terms of service.</string>
 
     <string name="button_open_minecraft_eula">Minecraft EULA</string>
+    <string name="button_support_developer">Support DroidBridge</string>
     <string name="button_open_droidbridge_privacy_policy">DroidBridge Privacy Policy</string>
     <string name="button_open_droidbridge_terms">DroidBridge Terms of Service</string>
     <string name="button_open_droidbridge_license">DroidBridge Licensing Info</string>

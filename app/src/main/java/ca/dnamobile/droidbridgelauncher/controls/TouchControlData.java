@@ -68,6 +68,12 @@ public final class TouchControlData {
     public static final String IMAGE_MODE_REPLACE = "replace";
     /** Optional user-selected image rendered inside this control. */
     @Nullable public String imageUri;
+    /**
+     * Optional second image ("image 2") drawn instead of {@link #imageUri} while the
+     * button is held, or while a toggle button is latched on. Uses the same mode,
+     * size and offsets as the first image.
+     */
+    @Nullable public String pressedImageUri;
     /** "background" keeps the button text/stroke; "replace" renders the image only. */
     @NonNull public String imageMode = IMAGE_MODE_BACKGROUND;
     /** User image transform controls used by the touch-control editor. */
@@ -195,6 +201,7 @@ public final class TouchControlData {
         copy.backgroundColor = backgroundColor;
         copy.toggleActiveColor = toggleActiveColor;
         copy.imageUri = imageUri;
+        copy.pressedImageUri = pressedImageUri;
         copy.imageMode = imageMode;
         copy.imageScalePercent = imageScalePercent;
         copy.imageOffsetXPercent = imageOffsetXPercent;
@@ -247,6 +254,9 @@ public final class TouchControlData {
         json.put("backgroundColor", backgroundColor);
         json.put("toggleActiveColor", toggleActiveColor);
         if (imageUri != null && !imageUri.trim().isEmpty()) json.put("imageUri", imageUri.trim());
+        if (pressedImageUri != null && !pressedImageUri.trim().isEmpty()) {
+            json.put("pressedImageUri", pressedImageUri.trim());
+        }
         json.put("imageMode", normalizeImageMode(imageMode));
         json.put("imageScalePercent", clampImageScalePercent(imageScalePercent));
         json.put("imageOffsetXPercent", clampImageOffsetPercent(imageOffsetXPercent));
@@ -305,6 +315,7 @@ public final class TouchControlData {
                 json.optInt("toggleColor", json.optInt("activeColor", data.toggleActiveColor))
         );
         data.imageUri = optNullableString(json, "imageUri", null);
+        data.pressedImageUri = optNullableString(json, "pressedImageUri", null);
         data.imageMode = normalizeImageMode(json.optString("imageMode", data.imageMode));
         data.imageScalePercent = clampImageScalePercent((float) json.optDouble("imageScalePercent", data.imageScalePercent));
         data.imageOffsetXPercent = clampImageOffsetPercent((float) json.optDouble("imageOffsetXPercent", data.imageOffsetXPercent));

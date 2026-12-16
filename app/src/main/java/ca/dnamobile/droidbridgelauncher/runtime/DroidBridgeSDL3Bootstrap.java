@@ -1030,8 +1030,12 @@ public final class DroidBridgeSDL3Bootstrap {
              */
             boolean native263PlusPersistent = directFreedreno
                     && isFreedreno263PlusPersistentMappingLaunch(selectedVersion);
+            // GameActivity publishes this only when the user enabled
+            // Settings > MobileGlues Persistent Buffers for a MobileGlues launch.
+            boolean mobileGluesPersistent = "mobileglues".equalsIgnoreCase(kind)
+                    && "1".equals(Os.getenv("DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS"));
             Os.setenv("DROIDBRIDGE_SDL3_DISABLE_PERSISTENT_MAPPING",
-                    (ltw || native263PlusPersistent) ? "0" : "1", true);
+                    (ltw || native263PlusPersistent || mobileGluesPersistent) ? "0" : "1", true);
 
             if (native263PlusPersistent) {
                 Os.setenv("MESA_GL_VERSION_OVERRIDE", "4.6", true);

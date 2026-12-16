@@ -184,7 +184,19 @@ public final class ControllerModCompat {
             append("GLFW gamepad shared-state JVM arg active: " + sharedStateFile.getAbsolutePath());
         }
 
-        if (legacy4JPresent) {
+        if (legacy4JPresent && !shouldUseLegacy4JControllerAgent(gameDirectory)) {
+            // The agent only patches Legacy4J 1.9.1+. On older builds it matches nothing,
+            // so keep it out of the JVM entirely and drop any stale -javaagent entry.
+            for (int i = patched.size() - 1; i >= 0; i--) {
+                String value = patched.get(i);
+                if (value != null && value.startsWith("-javaagent:")
+                        && value.contains("legacy4j_controller_compat_agent.jar")) {
+                    patched.remove(i);
+                }
+            }
+            appendStatus("Legacy4J runtime controller compatibility agent skipped: Legacy4J "
+                    + legacy4JVersionForLog(gameDirectory) + " is older than 1.9.1");
+        } else if (legacy4JPresent) {
             if (Legacy4JControllerCompatAgentInstaller.addJavaAgentArg(context, patched)) {
                 append("Legacy4J runtime controller compatibility agent active; mod jar is untouched");
             } else {
@@ -193,6 +205,114 @@ public final class ControllerModCompat {
         }
 
         return plan.copyWithJvmArgs(patched);
+    }
+
+    /**
+     * The Legacy4J controller agent only rewrites the SDLControllerHandler update gate
+     * that Legacy4J 1.9.1 introduced. Older Legacy4J builds (1.8.x on 1.21.1-1.21.8)
+     * never match it, so the agent is only added when Legacy4J is 1.9.1 or newer, or
+     * when the version cannot be read (keeps the old behaviour for unknown jars).
+     */
+    private static boolean shouldUseLegacy4JControllerAgent(@NonNull File gameDirectory) {
+        int[] version = findLegacy4JVersion(gameDirectory);
+        if (version == null) return true;
+        return compareVersion(version, new int[]{1, 9, 1}) >= 0;
+    }
+
+    @NonNull
+    private static String legacy4JVersionForLog(@NonNull File gameDirectory) {
+        int[] v = findLegacy4JVersion(gameDirectory);
+        return v == null ? "unknown" : (v[0] + "." + v[1] + "." + v[2]);
+    }
+
+    private static int compareVersion(@NonNull int[] a, @NonNull int[] b) {
+        for (int i = 0; i < 3; i++) {
+            if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+        }
+        return 0;
+    }
+
+    /** Reads the version of the jar whose mod id is "legacy" (Legacy4J). */
+    @Nullable
+    private static int[] findLegacy4JVersion(@NonNull File gameDirectory) {
+        File[] mods = new File(gameDirectory, "mods").listFiles(file -> file.isFile()
+                && file.getName().toLowerCase(Locale.ROOT).endsWith(".jar"));
+        if (mods == null) return null;
+
+        java.util.regex.Pattern fabricId = java.util.regex.Pattern.compile("\"id\"\\s*:\\s*\"legacy\"");
+        java.util.regex.Pattern fabricVersion = java.util.regex.Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"");
+        java.util.regex.Pattern tomlId = java.util.regex.Pattern.compile("(?m)^\\s*modId\\s*=\\s*\"legacy\"");
+        java.util.regex.Pattern tomlVersion = java.util.regex.Pattern.compile("(?m)^\\s*version\\s*=\\s*\"([^\"]+)\"");
+
+        for (File file : mods) {
+            String lowerName = file.getName().toLowerCase(Locale.ROOT);
+            if (!lowerName.contains("legacy")) continue;
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(file)) {
+                String fabric = readZipText(zip, "fabric.mod.json");
+                if (fabric != null && fabricId.matcher(fabric).find()) {
+                    java.util.regex.Matcher m = fabricVersion.matcher(fabric);
+                    int[] v = m.find() ? parseVersion(m.group(1)) : null;
+                    return v != null ? v : parseLegacy4JVersionFromName(lowerName);
+                }
+                for (String toml : new String[]{"META-INF/neoforge.mods.toml", "META-INF/mods.toml"}) {
+                    String text = readZipText(zip, toml);
+                    if (text == null) continue;
+                    java.util.regex.Matcher idMatch = tomlId.matcher(text);
+                    if (!idMatch.find()) continue;
+                    // Use the version line after modId="legacy" (skips loaderVersion etc.).
+                    String tail = text.substring(idMatch.start());
+                    java.util.regex.Matcher m = tomlVersion.matcher(tail);
+                    int[] v = m.find() ? parseVersion(m.group(1)) : null;
+                    return v != null ? v : parseLegacy4JVersionFromName(lowerName);
+                }
+            } catch (Throwable ignored) {
+                // Not a readable jar: keep looking.
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static String readZipText(@NonNull java.util.zip.ZipFile zip, @NonNull String name) throws IOException {
+        ZipEntry entry = zip.getEntry(name);
+        if (entry == null) return null;
+        try (java.io.InputStream in = zip.getInputStream(entry)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** "1.8.6-lts", "1.9.1+1.21.11" -> {1,8,6}; anything with ${...} or no x.y -> null. */
+    @Nullable
+    private static int[] parseVersion(@Nullable String text) {
+        if (text == null || text.contains("${")) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^\\s*(\\d+)\\.(\\d+)(?:\\.(\\d+))?").matcher(text);
+        if (!m.find()) return null;
+        return new int[]{
+                Integer.parseInt(m.group(1)),
+                Integer.parseInt(m.group(2)),
+                m.group(3) == null ? 0 : Integer.parseInt(m.group(3))
+        };
+    }
+
+    /** Legacy4J-1.21.1-1.8.6-lts-neoforge.jar -> {1,8,6}: the x.y.z after the Minecraft version. */
+    @Nullable
+    private static int[] parseLegacy4JVersionFromName(@NonNull String lowerName) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(\\d+)\\.(\\d+)\\.(\\d+)").matcher(lowerName);
+        while (m.find()) {
+            int major = Integer.parseInt(m.group(1));
+            int minor = Integer.parseInt(m.group(2));
+            // Skip Minecraft versions (1.20+, 26.x); Legacy4J itself is 1.x below 20.
+            if (major == 1 && minor < 20) {
+                return new int[]{major, minor, Integer.parseInt(m.group(3))};
+            }
+        }
+        return null;
     }
 
     private static boolean needsGlfwGamepadStateJvmArg(@NonNull File gameDirectory) {

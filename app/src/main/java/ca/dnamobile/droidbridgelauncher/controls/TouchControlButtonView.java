@@ -105,6 +105,9 @@ final class TouchControlButtonView extends TextView {
     private final Path imageClipPath = new Path();
     @Nullable private Bitmap controlImageBitmap;
     @Nullable private String loadedImageUri;
+    /** The optional "image 2" shown while the button is pressed. */
+    @Nullable private Bitmap pressedImageBitmap;
+    @Nullable private String loadedPressedImageUri;
 
     private boolean editMode;
     private boolean editSelected;
@@ -186,6 +189,9 @@ final class TouchControlButtonView extends TextView {
         if (!sameNullableString(loadedImageUri, data.imageUri)) {
             releaseControlImage();
         }
+        if (!sameNullableString(loadedPressedImageUri, data.pressedImageUri)) {
+            releasePressedImage();
+        }
         setupJoystickPaints();
         setBackground(makeBackground(editMode));
         updateInteractionAlpha();
@@ -257,7 +263,11 @@ final class TouchControlButtonView extends TextView {
 
     private void updateInteractionAlpha() {
         float displayAlpha = resolvedDisplayAlpha();
-        if (!editMode && (touchFeedbackActive || gamepadActionFeedbackActive || gamepadJoystickFeedbackActive)) {
+        if (!editMode
+                && !hasPressedImageConfigured()
+                && (touchFeedbackActive || gamepadActionFeedbackActive || gamepadJoystickFeedbackActive)) {
+            // A button with a pressed image ("image 2") shows that image as its
+            // feedback instead of dimming.
             // Touch presses and mirrored physical-controller presses share the same
             // user-selected feedback alpha. A latched toggle still communicates its
             // persistent state with toggleActiveColor rather than opacity.
@@ -1062,8 +1072,22 @@ final class TouchControlButtonView extends TextView {
         return data.imageUri != null && !data.imageUri.trim().isEmpty();
     }
 
+    private boolean hasPressedImageConfigured() {
+        return data.pressedImageUri != null && !data.pressedImageUri.trim().isEmpty();
+    }
+
+    /** Held by a finger or a controller, or a toggle latched on (never in the editor). */
+    private boolean showsPressedImage() {
+        if (editMode || !hasPressedImageConfigured()) return false;
+        return touchFeedbackActive
+                || gamepadActionFeedbackActive
+                || gamepadJoystickFeedbackActive
+                || (data.toggle && pressedState);
+    }
+
     private void drawControlImage(@NonNull Canvas canvas) {
-        Bitmap bitmap = ensureControlImageLoaded();
+        Bitmap bitmap = showsPressedImage() ? ensurePressedImageLoaded() : null;
+        if (bitmap == null || bitmap.isRecycled()) bitmap = ensureControlImageLoaded();
         if (bitmap == null || bitmap.isRecycled()) return;
 
         float viewWidth = Math.max(1f, getWidth());
@@ -1122,11 +1146,45 @@ final class TouchControlButtonView extends TextView {
 
         releaseControlImage();
         loadedImageUri = uriText;
+        controlImageBitmap = decodeControlImage(uriText);
+        return controlImageBitmap;
+    }
+
+    @Nullable
+    private Bitmap ensurePressedImageLoaded() {
+        String uriText = data.pressedImageUri == null ? null : data.pressedImageUri.trim();
+        if (uriText == null || uriText.isEmpty()) {
+            releasePressedImage();
+            return null;
+        }
+        if (pressedImageBitmap != null && !pressedImageBitmap.isRecycled()
+                && uriText.equals(loadedPressedImageUri)) {
+            return pressedImageBitmap;
+        }
+
+        releasePressedImage();
+        loadedPressedImageUri = uriText;
+        pressedImageBitmap = decodeControlImage(uriText);
+        return pressedImageBitmap;
+    }
+
+    /** Images bundled with DroidBridge (built-in layouts) use this prefix. */
+    static final String BUNDLED_IMAGE_PREFIX = "file:///android_asset/";
+
+    @Nullable
+    private InputStream openControlImage(@NonNull String uriText) throws Exception {
+        if (uriText.startsWith(BUNDLED_IMAGE_PREFIX)) {
+            return getContext().getAssets().open(uriText.substring(BUNDLED_IMAGE_PREFIX.length()));
+        }
+        return getContext().getContentResolver().openInputStream(Uri.parse(uriText));
+    }
+
+    @Nullable
+    private Bitmap decodeControlImage(@NonNull String uriText) {
         try {
-            Uri uri = Uri.parse(uriText);
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
-            try (InputStream input = getContext().getContentResolver().openInputStream(uri)) {
+            try (InputStream input = openControlImage(uriText)) {
                 if (input != null) BitmapFactory.decodeStream(input, null, bounds);
             }
             int maxDimension = Math.max(bounds.outWidth, bounds.outHeight);
@@ -1135,14 +1193,13 @@ final class TouchControlButtonView extends TextView {
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = Math.max(1, sample);
             options.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            try (InputStream input = getContext().getContentResolver().openInputStream(uri)) {
-                if (input != null) controlImageBitmap = BitmapFactory.decodeStream(input, null, options);
+            try (InputStream input = openControlImage(uriText)) {
+                if (input != null) return BitmapFactory.decodeStream(input, null, options);
             }
         } catch (Throwable throwable) {
             Logging.e(TAG, "Unable to load custom touch-control image " + uriText, throwable);
-            controlImageBitmap = null;
         }
-        return controlImageBitmap;
+        return null;
     }
 
     private void releaseControlImage() {
@@ -1151,6 +1208,14 @@ final class TouchControlButtonView extends TextView {
         }
         controlImageBitmap = null;
         loadedImageUri = null;
+    }
+
+    private void releasePressedImage() {
+        if (pressedImageBitmap != null && !pressedImageBitmap.isRecycled()) {
+            pressedImageBitmap.recycle();
+        }
+        pressedImageBitmap = null;
+        loadedPressedImageUri = null;
     }
 
     private static boolean sameNullableString(@Nullable String a, @Nullable String b) {
@@ -1168,6 +1233,7 @@ final class TouchControlButtonView extends TextView {
     protected void onDetachedFromWindow() {
         releaseInputState();
         releaseControlImage();
+        releasePressedImage();
         super.onDetachedFromWindow();
     }
 }

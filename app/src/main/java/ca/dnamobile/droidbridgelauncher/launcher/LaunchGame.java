@@ -382,6 +382,13 @@ public final class LaunchGame {
                     gameDirectory,
                     listener
             );
+            plan = appendGraphicsBackendLaunchArg(
+                    plan,
+                    launchVersionId,
+                    versionJson,
+                    effectiveGraphicsApiMode,
+                    skipVanillaGraphicsApiOverride
+            );
             plan = appendMethodInjectorAgentIfNeeded(context, plan, targetJava, gameDirectory);
             plan = InstanceLaunchSettings.applyJvmOverrides(context, plan, perInstanceSettings);
             // Apply final DH guards after user JVM arguments so a stale
@@ -998,6 +1005,63 @@ public final class LaunchGame {
         return BtaRendererPolicy.KRYPTON_RENDERER_IDENTIFIER.equals(renderer.getUniqueIdentifier())
                 || identity.contains("krypton")
                 || identity.contains("libng_gl4es");
+    }
+
+    @NonNull
+    /**
+     * Passes the launcher's Graphics API choice to Minecraft 26.2+ as the
+     * {@code --graphicsBackend} launch argument, in addition to options.txt.
+     *
+     * Minecraft gives the launch argument priority over options.txt, the in-game
+     * Graphics API setting and its own crash-recovery fallback ("Graphics backend
+     * forced to ... by launch argument"). options.txt alone could be overridden on
+     * 26.4, so an explicit per-instance (or global) OpenGL/Vulkan choice did not
+     * always reach the game. "Default" passes nothing and leaves Minecraft in charge.
+     * Older builds that lack the option ignore it (Main allows unrecognized options).
+     */
+    private static LaunchPlan appendGraphicsBackendLaunchArg(
+            @NonNull LaunchPlan plan,
+            @NonNull String launchVersionId,
+            @NonNull JSONObject versionJson,
+            @NonNull String effectiveGraphicsApiMode,
+            boolean skipVanillaGraphicsApiOverride
+    ) {
+        if (skipVanillaGraphicsApiOverride) return plan;
+        if (!GraphicsBackendHelper.supportsBuiltInGraphicsApi(launchVersionId, versionJson)) {
+            return plan;
+        }
+
+        ArrayList<String> gameArgs = new ArrayList<>(plan.getGameArgs());
+        boolean removedExisting = false;
+        for (int i = gameArgs.size() - 1; i >= 0; i--) {
+            String arg = gameArgs.get(i);
+            if ("--graphicsBackend".equals(arg)) {
+                gameArgs.remove(i);
+                if (i < gameArgs.size()) gameArgs.remove(i);
+                removedExisting = true;
+            } else if (arg != null && arg.startsWith("--graphicsBackend=")) {
+                gameArgs.remove(i);
+                removedExisting = true;
+            }
+        }
+
+        String backend = null;
+        if (InstanceLaunchSettings.GRAPHICS_API_VULKAN.equals(effectiveGraphicsApiMode)) {
+            backend = "vulkan";
+        } else if (InstanceLaunchSettings.GRAPHICS_API_OPENGL.equals(effectiveGraphicsApiMode)) {
+            backend = "opengl";
+        }
+
+        if (backend == null) {
+            if (!removedExisting) return plan;
+            safeAppendLog("Graphics API launch argument: none (Minecraft default)");
+            return plan.copyWithGameArgs(gameArgs);
+        }
+
+        gameArgs.add("--graphicsBackend");
+        gameArgs.add(backend);
+        safeAppendLog("Graphics API launch argument: --graphicsBackend " + backend);
+        return plan.copyWithGameArgs(gameArgs);
     }
 
     @NonNull
@@ -1717,6 +1781,8 @@ public final class LaunchGame {
                 + onOff(LauncherPreferences.isForceHighRefreshRateEnabled(context)));
         safeAppendLog("Performance logger: "
                 + onOff(LauncherPreferences.isPerformanceLoggerEnabled(context)));
+        safeAppendLog("MobileGlues persistent buffers: "
+                + onOff(LauncherPreferences.isMobileGluesPersistentBuffersEnabled(context)));
 
         GameResolutionSettings.Profile resolutionOverride =
                 InstanceLaunchSettings.resolveResolutionProfileOverride(perInstanceSettings);

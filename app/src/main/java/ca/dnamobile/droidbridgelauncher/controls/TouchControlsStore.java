@@ -89,7 +89,42 @@ public final class TouchControlsStore {
         // setting; only restore the default file's coordinate identity.
         repairDefaultLayoutProfile(target);
         upgradeLegacyStockDefaultLayout(target);
+        installBundledExtraLayouts(context);
         return target;
+    }
+
+    private static final String BUNDLED_LAYOUTS_PREFS = "touch_controls_bundled_layouts";
+    /** Extra built-in layouts: asset, file name in the layouts folder, install flag. */
+    private static final String[][] BUNDLED_EXTRA_LAYOUTS = new String[][]{
+            {"touch_controls/bedrock_style.json", "bedrock_style.json", "bedrock_style_v1"},
+            {"touch_controls/bedrock_style_java.json", "bedrock_style_java.json", "bedrock_style_java_v1"},
+    };
+
+    /**
+     * Copies each extra built-in layout into the layouts folder once, beside the
+     * default. After that it is the user's own file: edits stay, and a layout they
+     * delete is not brought back.
+     */
+    private static void installBundledExtraLayouts(@NonNull Context context) {
+        android.content.SharedPreferences prefs =
+                context.getSharedPreferences(BUNDLED_LAYOUTS_PREFS, Context.MODE_PRIVATE);
+        for (String[] layout : BUNDLED_EXTRA_LAYOUTS) {
+            if (prefs.getBoolean(layout[2], false)) continue;
+            File target = new File(getControlsDir(context), layout[1]);
+            if (!target.isFile() || target.length() == 0) {
+                try (InputStream input = context.getAssets().open(layout[0])) {
+                    TouchControlsLayoutData data =
+                            TouchControlsLayoutData.fromJson(new JSONObject(readStreamText(input)));
+                    saveLayout(target, data);
+                    Logging.i(TAG, "Installed built-in touch layout: " + layout[0]);
+                } catch (Throwable throwable) {
+                    // Not marked installed: the next start tries again.
+                    Logging.e(TAG, "Unable to install built-in touch layout " + layout[0], throwable);
+                    continue;
+                }
+            }
+            prefs.edit().putBoolean(layout[2], true).apply();
+        }
     }
 
     @NonNull
@@ -428,6 +463,7 @@ public final class TouchControlsStore {
                 updated.toggleActiveColor = previous.toggleActiveColor;
                 updated.strokeColor = previous.strokeColor;
                 updated.imageUri = previous.imageUri;
+                updated.pressedImageUri = previous.pressedImageUri;
                 updated.imageMode = previous.imageMode;
                 updated.imageScalePercent = previous.imageScalePercent;
                 updated.imageOffsetXPercent = previous.imageOffsetXPercent;

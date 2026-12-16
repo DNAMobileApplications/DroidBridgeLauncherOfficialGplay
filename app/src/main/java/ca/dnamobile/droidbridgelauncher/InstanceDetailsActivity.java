@@ -206,6 +206,7 @@ public final class InstanceDetailsActivity extends ControllerNavigationActivity 
     private static final int MENU_SHARE_CRASH_LOG = 12;
     private static final int MENU_MIGRATE_CLEANROOM = 13;
     private static final int MENU_REPAIR_CLEANROOM = 14;
+    private static final int MENU_UPDATE_CLEANROOM = 15;
 
     private ActivityInstanceDetailsBinding binding;
     private AccountStore accountStore;
@@ -1003,6 +1004,7 @@ public final class InstanceDetailsActivity extends ControllerNavigationActivity 
         if (CleanroomMigrationManager.isEligible(cleanroomCandidate)) {
             addInstanceSettingsMenuRow(menuLayout, "Migrate to Cleanroom (Java 25)", dialogRef, MENU_MIGRATE_CLEANROOM);
         } else if (CleanroomCompatibilityManager.isRepairEligible(cleanroomCandidate)) {
+            addInstanceSettingsMenuRow(menuLayout, "Update Cleanroom", dialogRef, MENU_UPDATE_CLEANROOM);
             addInstanceSettingsMenuRow(menuLayout, "Repair Cleanroom Modpack Compatibility", dialogRef, MENU_REPAIR_CLEANROOM);
         }
         addInstanceSettingsMenuRow(menuLayout, R.string.instance_settings_export_modpack, dialogRef, MENU_EXPORT_MODPACK);
@@ -1150,6 +1152,10 @@ public final class InstanceDetailsActivity extends ControllerNavigationActivity 
         }
         if (itemId == MENU_REPAIR_CLEANROOM) {
             showCleanroomCompatibilityRepairDialog();
+            return;
+        }
+        if (itemId == MENU_UPDATE_CLEANROOM) {
+            showCleanroomUpdateDialog();
         }
     }
 
@@ -1170,6 +1176,15 @@ public final class InstanceDetailsActivity extends ControllerNavigationActivity 
     private void showCleanroomMigrationDialog() {
         LauncherInstance instance = findCurrentInstance();
         CleanroomMigrationDialog.showForInstance(this, instance, (updated, message) -> {
+            applyUpdatedInstance(updated);
+            setResult(RESULT_OK);
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        });
+    }
+
+    private void showCleanroomUpdateDialog() {
+        LauncherInstance instance = findCurrentInstance();
+        CleanroomMigrationDialog.showUpdateForInstance(this, instance, (updated, message) -> {
             applyUpdatedInstance(updated);
             setResult(RESULT_OK);
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();

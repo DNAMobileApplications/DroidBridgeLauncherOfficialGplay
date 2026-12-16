@@ -205,8 +205,8 @@ def apkFileSafeValue = { Object value, String fallback ->
     return safeValue.isEmpty() ? fallback : safeValue
 }
 
-def launcherVersionCode = 153
-def launcherVersionName = '0.12.03'
+def launcherVersionCode = 158
+def launcherVersionName = '0.12.13'
 def launcherVersionNameForFile = apkFileSafeValue(launcherVersionName, 'unknown')
 def launcherArchiveName = "DroidBridge-Launcher-v${launcherVersionNameForFile}-build${launcherVersionCode}"
 
@@ -652,6 +652,10 @@ dependencies {
     // update in the app. Without it the checker could only read the Play web page,
     // which no longer shows the version.
     implementation 'com.google.android.play:app-update:2.1.0'
+
+    // Google Play Billing: the optional "Support development" tips
+    // (support/SupportBilling.java). Consumable one-time products; they unlock nothing.
+    implementation 'com.android.billingclient:billing:8.3.0'
 
     implementation 'org.apache.commons:commons-compress:1.27.1'
     implementation 'org.tukaani:xz:1.10'

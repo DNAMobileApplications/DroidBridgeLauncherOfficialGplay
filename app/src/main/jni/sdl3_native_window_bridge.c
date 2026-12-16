@@ -114,6 +114,14 @@ typedef bool (*db_sdl_gl_destroy_context_fn)(void *);
 extern void *droidbridgeCreateContext(void *contextSrc);
 extern void droidbridgeMakeCurrent(void *window);
 extern void droidbridgeSwapBuffers(void);
+/* egl_bridge.c (same library): Performance Logger frame accounting. */
+extern void droidbridgePerfRecordPresent(int64_t presentEntryNs, int64_t swapDurationNs);
+/* egl_bridge.c (same library): display-synced frame release time, or -1. */
+extern int64_t droidbridgeVsyncPaceRelease(int64_t nowNs, int targetFps, int64_t *lastSlotNs);
+/* >0 while the OpenJDK direct swap is presenting, so a hooked SDL_GL_SwapWindow
+ * it calls into does not count the same frame a second time. */
+static __thread int g_perf_present_depth = 0;
+static int64_t db_monotonic_time_ns(void);
 extern void droidbridgeSwapInterval(int interval);
 typedef SDL_Window *(*db_sdl_create_window_fn)(const char *, int, int, uint64_t);
 typedef SDL_Window *(*db_sdl_create_window_with_properties_fn)(uint32_t);
@@ -1915,6 +1923,9 @@ static bool db_sdl3_gl_swap_window(SDL_Window *window) {
     db_sdl_gl_swap_window_fn real = g_real_sdl_gl_swap_window;
     if (real == NULL) return false;
 
+    const int perf_outer = g_perf_present_depth == 0;
+    const int64_t perf_entry_ns = perf_outer ? db_monotonic_time_ns() : 0;
+
     if (db_wrapped_context_guard_enabled() && g_wrapped_sdl_context != NULL
             && g_real_sdl_gl_make_current != NULL) {
         void *current_context = g_real_sdl_gl_get_current_context != NULL
@@ -1928,7 +1939,11 @@ static bool db_sdl3_gl_swap_window(SDL_Window *window) {
         (void) droidbridge_sdl3_ensure_current_gl_context("SDL_GL_SwapWindow");
     }
 
+    const int64_t perf_swap_start_ns = perf_outer ? db_monotonic_time_ns() : 0;
     bool result = real(window);
+    if (perf_outer) {
+        droidbridgePerfRecordPresent(perf_entry_ns, db_monotonic_time_ns() - perf_swap_start_ns);
+    }
     if (db_wrapped_context_guard_enabled()) {
         const char *error = (!result && g_real_sdl_get_error != NULL)
                 ? g_real_sdl_get_error() : "";
@@ -1997,9 +2012,18 @@ static void db_pace_openjdk_present(void) {
     int64_t now_ns = db_monotonic_time_ns();
     if (now_ns <= 0 || period_ns <= 0) return;
 
+    /* Prefer releasing the frame on the display's own refresh grid (see
+     * DroidBridgeVsyncPacer in egl_bridge.c); the timer is the fallback. */
+    static int64_t vsync_slot_ns = 0;
+    const int64_t vsync_release = droidbridgeVsyncPaceRelease(now_ns, target_fps, &vsync_slot_ns);
+
     int64_t wait_ns = 0;
     pthread_mutex_lock(&g_openjdk_pacing_mutex);
-    if (g_openjdk_next_present_ns <= 0
+    if (vsync_release >= 0) {
+        wait_ns = vsync_release - now_ns;
+        /* Keep the timer state continuous in case the next frame falls back. */
+        g_openjdk_next_present_ns = (vsync_release > now_ns ? vsync_release : now_ns) + period_ns;
+    } else if (g_openjdk_next_present_ns <= 0
             || now_ns > g_openjdk_next_present_ns + (period_ns * 4)) {
         g_openjdk_next_present_ns = now_ns + period_ns;
     } else {
@@ -2302,12 +2326,16 @@ int droidbridge_sdl3_present_openjdk_frame(void *window_ptr,
     db_pace_openjdk_present();
 
     int64_t swap_start_ns = db_monotonic_time_ns();
+    ++g_perf_present_depth;
     bool result = original(window);
+    --g_perf_present_depth;
     int64_t swap_end_ns = db_monotonic_time_ns();
     db_update_openjdk_present_behavior(
             present_entry_ns,
             swap_start_ns,
             swap_end_ns);
+    /* Performance Logger: this route never reaches droidbridgeSwapBuffers(). */
+    droidbridgePerfRecordPresent(present_entry_ns, swap_end_ns - swap_start_ns);
     int egl_fallback = 0;
 
     /* SDL may reject a swap when its internal current-context bookkeeping was
@@ -2486,6 +2514,12 @@ static bool db_sdl3_gl_get_attribute(int attr, int *value) {
 }
 
 static bool db_disable_persistent_mapping(void) {
+    /* User opted in (Settings > MobileGlues Persistent Buffers): MobileGlues keeps
+     * buffer storage. Checked first, like the EGL shim and the LWJGL hook. */
+    if (db_truthy_env("DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS")
+            && db_is_mobileglues_renderer()) {
+        return false;
+    }
     if (db_truthy_env("DROIDBRIDGE_SDL3_DISABLE_PERSISTENT_MAPPING")) return true;
     return db_sdl3_wrapped_opengl_enabled() && !db_is_ltw_renderer();
 }

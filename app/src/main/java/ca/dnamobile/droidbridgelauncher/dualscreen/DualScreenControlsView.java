@@ -366,6 +366,12 @@ final class DualScreenControlsView extends View {
     // resolved the active profile to an actual gameplay scroll action. Keep that
     // short-lived prediction visible until the HUD state writer acknowledges it.
     private int pendingControllerHotbarSlot = -1;
+    // Game slot when the current L1/R1 guess started, and the direction of travel. If the game
+    // reports a slot that is neither the guess nor a step on the way to it, the guess was wrong
+    // (a press the game merged/skipped, or one it saw and we debounced): show the game's slot now
+    // instead of holding the wrong guess until the ack timeout and then jumping.
+    private int pendingControllerBaseLive = -1;
+    private int pendingControllerDirection = 0;
     private long pendingControllerHotbarUntilMs = 0L;
     private long lastControllerHotbarNavMs = 0L;
     private boolean dualSettingsOpen = false;
@@ -1065,7 +1071,7 @@ final class DualScreenControlsView extends View {
 
     private static boolean uses26FullFrameCapture(@NonNull String path) {
         String value = path.toLowerCase(Locale.ROOT);
-        String[] versions = {"26.1", "26.1.2", "26.2", "26.3"};
+        String[] versions = {"26.1", "26.1.2", "26.2", "26.3", "26.4"};
         for (String version : versions) {
             int index = value.indexOf(version);
             while (index >= 0) {
@@ -1186,6 +1192,45 @@ final class DualScreenControlsView extends View {
         return new File(new File(gameDir, "config"), fileName);
     }
 
+    private long legacy4JCheckNextMs = 0L;
+    private boolean legacy4JInstance = false;
+
+    /** True when the running instance's mods folder holds Legacy4J (rechecked every 5 s). */
+    private boolean isLegacy4JInstance() {
+        long now = SystemClock.uptimeMillis();
+        if (now < legacy4JCheckNextMs) return legacy4JInstance;
+        legacy4JCheckNextMs = now + 5000L;
+        boolean found = false;
+        try {
+            File gameDir = hudStateFile.getParentFile();
+            if (gameDir == null) gameDir = new File(System.getProperty("user.dir", "."));
+            File[] mods = new File(gameDir, "mods").listFiles();
+            if (mods != null) {
+                for (File mod : mods) {
+                    String name = mod.getName().toLowerCase(Locale.ROOT);
+                    // Our own Legacy4J build has "legacy4j" in its name too: skip it.
+                    if (name.endsWith(".jar") && name.contains("legacy4j")
+                            && !name.contains("dual-screen") && !name.contains("dualscreen")) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        legacy4JInstance = found;
+        return found;
+    }
+
+    /** The mod writes the open screen's title (empty in-world). Chat doesn't count. */
+    private static boolean isMenuScreenOpen(@NonNull HudState state) {
+        String title = state.screenTitle;
+        if (title == null) return false;
+        title = title.trim();
+        if (title.isEmpty()) return false;
+        return !title.toLowerCase(Locale.ROOT).contains("chat");
+    }
+
     @NonNull
     private LegacyHudOptions readLegacyHudOptions() {
         long now = SystemClock.uptimeMillis();
@@ -1249,6 +1294,11 @@ final class DualScreenControlsView extends View {
         if (!options.legacyHudEnabled) return;
         HudState state = hudState;
         if (state == null || !state.shouldDrawLiveHud()) return;
+        // 2026-12-10: Legacy4J menus (crafting, inventory, pause...) have no dimmed
+        // background, so the launcher-drawn hearts/hunger/XP sat on top of them. Hide
+        // this top overlay while a menu is open, but only in Legacy4J instances so
+        // vanilla setups keep the old behaviour. Chat keeps the HUD, like the game.
+        if (isLegacy4JInstance() && isMenuScreenOpen(state)) return;
 
         float width = Math.max(1f, getWidth());
         float height = Math.max(1f, getHeight());
@@ -2357,7 +2407,8 @@ final class DualScreenControlsView extends View {
                 touchedHotbarSlot = -1;
                 return;
             }
-            if (SystemClock.uptimeMillis() < pendingControllerHotbarUntilMs) {
+            if (SystemClock.uptimeMillis() < pendingControllerHotbarUntilMs
+                    && isOnTheWayToControllerGuess(live)) {
                 selectedSlot = pendingControllerHotbarSlot;
                 return;
             }
@@ -2369,6 +2420,22 @@ final class DualScreenControlsView extends View {
         // Keep the current selector stable for the duration of an active drag gesture.
         if (activeTouches.size() > 0 && touchedHotbarSlot >= 0) return;
         if (selectedSlot != live) selectedSlot = live;
+    }
+
+    /** True while the game's slot is still where the guess started or between there and the guess. */
+    private boolean isOnTheWayToControllerGuess(int live) {
+        int base = pendingControllerBaseLive;
+        int target = pendingControllerHotbarSlot;
+        int dir = pendingControllerDirection;
+        if (base < 0 || target < 0 || dir == 0) return true;
+        int slot = base;
+        for (int i = 0; i < SLOT_COUNT; i++) {
+            if (slot == live) return true;
+            if (slot == target) return false;
+            slot = (slot + dir) % SLOT_COUNT;
+            if (slot < 0) slot += SLOT_COUNT;
+        }
+        return false;
     }
 
     private void selectHotbarByTouch(int slot) {
@@ -6469,11 +6536,33 @@ final class DualScreenControlsView extends View {
     @NonNull private final HashSet<String> craftMenuRedrawnIcons = new HashSet<>();
     private int craftMenuIconVersion = Integer.MIN_VALUE;
 
+    @Nullable private android.content.SharedPreferences craftMenuIconPrefs;
+
     /** The mod's "iconVersion": when it changes, every menu icon is drawn again by the game. */
     void setCraftMenuIconVersion(int version) {
         if (version == craftMenuIconVersion) return;
         craftMenuIconVersion = version;
         craftMenuRedrawnIcons.clear();
+    }
+
+    /**
+     * True once per item and icon version, kept across launcher starts: the icon must be drawn again because its saved
+     * PNG came from another mod icon version. Saved icons of the current version are reused, so the menu opens at once.
+     */
+    private boolean craftMenuIconNeedsRedraw(@NonNull String key) {
+        if (!craftMenuRedrawnIcons.add(key)) return false;
+        if (craftMenuRedrawnIcons.size() > 4000) craftMenuRedrawnIcons.clear();
+        try {
+            if (craftMenuIconPrefs == null) {
+                craftMenuIconPrefs = getContext().getApplicationContext()
+                        .getSharedPreferences("droidbridge_craft_menu_icons", android.content.Context.MODE_PRIVATE);
+            }
+            if (craftMenuIconPrefs.getInt(key, Integer.MIN_VALUE) == craftMenuIconVersion) return false;
+            craftMenuIconPrefs.edit().putInt(key, craftMenuIconVersion).apply();
+        } catch (Throwable ignored) {
+            // No preferences: fall back to redrawing once per launcher run.
+        }
+        return true;
     }
     @Nullable private Bitmap craftMenuFontWidthsSource;
     @Nullable private int[] craftMenuFontWidths;
@@ -6482,8 +6571,86 @@ final class DualScreenControlsView extends View {
     @NonNull private final RectF craftMenuDst = new RectF();
     @NonNull private final RectF craftMenuIcon = new RectF();
 
+    @NonNull private final Bitmap[] craftMenuArmorOutlines = new Bitmap[4];
+    private boolean craftMenuArmorOutlinesRequested;
+    private boolean craftMenuArmorOutlinesDone;
+
+    /**
+     * Crafting menu, Inventory tab: the game's own empty-armor-slot outline for piece 0 helmet, 1 chestplate,
+     * 2 leggings, 3 boots, or null (not loaded yet, or the game has none). Read once from the installed game jars
+     * on a background thread: 1.20.2+ gui sprites, 1.13+ item textures, 1.7-1.12 items textures.
+     */
+    @Nullable
+    synchronized Bitmap getCraftMenuArmorOutline(int piece) {
+        if (piece < 0 || piece > 3) return null;
+        if (!craftMenuArmorOutlinesRequested) {
+            craftMenuArmorOutlinesRequested = true;
+            Thread t = new Thread(this::loadCraftMenuArmorOutlines, "DroidBridge-ArmorOutlines");
+            t.setPriority(Thread.MIN_PRIORITY);
+            t.start();
+        }
+        return craftMenuArmorOutlines[piece];
+    }
+
+    /** True once the outline lookup finished (found or not), so the menu can stop waiting for it. */
+    synchronized boolean isCraftMenuArmorOutlineLookupDone() {
+        return craftMenuArmorOutlinesDone;
+    }
+
+    private void loadCraftMenuArmorOutlines() {
+        String[] pieces = {"helmet", "chestplate", "leggings", "boots"};
+        Bitmap[] found = new Bitmap[4];
+        for (int i = 0; i < 4; i++) {
+            String[] paths = {
+                    "assets/minecraft/textures/gui/sprites/container/slot/" + pieces[i] + ".png",
+                    "assets/minecraft/textures/item/empty_armor_slot_" + pieces[i] + ".png",
+                    "assets/minecraft/textures/items/empty_armor_slot_" + pieces[i] + ".png"
+            };
+            for (String path : paths) {
+                try {
+                    File f = extractInstalledAssetFromJars(path);
+                    if (f == null || !f.isFile() || f.length() <= 0L) continue;
+                    BitmapFactory.Options options = new BitmapFactory.Options();
+                    options.inScaled = false;
+                    Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath(), options);
+                    if (b != null) {
+                        found[i] = b;
+                        break;
+                    }
+                } catch (Throwable t) {
+                    Logging.e(TAG, "armor outline " + path, t);
+                }
+            }
+        }
+        synchronized (this) {
+            System.arraycopy(found, 0, craftMenuArmorOutlines, 0, 4);
+            craftMenuArmorOutlinesDone = true;
+        }
+        postInvalidate();
+    }
+
     void getCraftMenuHotbarBounds(@NonNull RectF out) {
         out.set(hotbarOuter);
+    }
+
+    /** Crafting menu, Inventory tab: the hotbar slot (0-8) under (x, y), or -1. */
+    int craftMenuHotbarSlotAt(float x, float y) {
+        if (hotbarOuter.isEmpty() || !hotbarOuter.contains(x, y)) return -1;
+        for (int i = 0; i < SLOT_COUNT; i++) {
+            RectF slot = hotbarSlots[i];
+            if (x >= slot.left && x < slot.right) return i;
+        }
+        float w = hotbarOuter.width() / SLOT_COUNT;
+        return Math.max(0, Math.min(SLOT_COUNT - 1, (int) ((x - hotbarOuter.left) / Math.max(1f, w))));
+    }
+
+    /** Crafting menu: the screen rectangle of hotbar slot {@code i}, empty if unknown. */
+    void getCraftMenuHotbarSlot(int i, @NonNull RectF out) {
+        if (i < 0 || i >= SLOT_COUNT || hotbarSlots[i] == null) {
+            out.setEmpty();
+            return;
+        }
+        out.set(hotbarSlots[i]);
     }
 
     /** True when the HUD draws its own hotbar (live in-world state). Otherwise the crafting menu asks for one. */
@@ -6523,10 +6690,9 @@ final class DualScreenControlsView extends View {
         if (bridge != null && bridge.isProtocolReady()) {
             String key = itemId.trim().toLowerCase(Locale.ROOT);
             if (key.indexOf(':') < 0) key = "minecraft:" + key;
-            // Once per launcher run and icon version, drop any saved PNG (it may come from an older mod build)
-            // and have the game draw the icon again.
-            if (craftMenuRedrawnIcons.add(key)) {
-                if (craftMenuRedrawnIcons.size() > 4000) craftMenuRedrawnIcons.clear();
+            // Once per item and icon version, drop any saved PNG from an older mod build and have the game draw the
+            // icon again. Icons saved for the current version are reused across launcher starts.
+            if (craftMenuIconNeedsRedraw(key)) {
                 bridge.requestIconRedraw(key);
             }
             Bitmap live = bridge.getIcon(key);
@@ -6542,20 +6708,11 @@ final class DualScreenControlsView extends View {
             }
             bridge.requestIcon(key);
         }
-        // Stand-in until the game's icon arrives. Chests get a painted closed chest instead of the generic one.
-        Bitmap chest = CraftMenuChestIcon.get(itemId);
-        if (chest != null) {
-            fill.setFilterBitmap(true);
-            fill.setDither(false);
-            canvas.drawBitmap(chest, null, bounds, fill);
-            fill.setFilterBitmap(false);
-            if (count > 1) {
-                drawMinecraftItemCount(canvas, String.valueOf(count), bounds.right, bounds.bottom,
-                        Math.max(1f, bounds.width() / 16f));
-            }
-            return false;
+        if (bridge == null || !bridge.isProtocolReady()) {
+            // No icon mailbox at all (older mod): the HUD's usual icon path is the only option.
+            drawCraftMenuItemFallback(canvas, bounds, itemId, name, count);
         }
-        drawCraftMenuItemFallback(canvas, bounds, itemId, name, count);
+        // Otherwise draw nothing until the game's own render arrives: no launcher-made stand-ins.
         return false;
     }
 
@@ -6828,6 +6985,8 @@ final class DualScreenControlsView extends View {
      * through GameActivity to Minecraft. Never send input from this method.
      */
     void previewControllerHotbarDelta(int delta) {
+        // Legacy4J: L1/R1 switch tabs inside its menus. Don't move the hotbar guess then.
+        if (isMenuScreenOpen(hudState) && isLegacy4JInstance()) return;
         applyControllerHotbarVisualFeedback(delta);
     }
 
@@ -6852,6 +7011,10 @@ final class DualScreenControlsView extends View {
         int next = (base + delta) % SLOT_COUNT;
         if (next < 0) next += SLOT_COUNT;
 
+        if (pendingControllerHotbarSlot < 0) {
+            pendingControllerBaseLive = hudState.isFresh() ? hudState.selectedSlot : -1;
+        }
+        pendingControllerDirection = delta > 0 ? 1 : -1;
         selectedSlot = next;
         touchedHotbarSlot = next;
         pendingControllerHotbarSlot = next;

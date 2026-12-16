@@ -45,6 +45,8 @@
 #include <environ/environ.h>
 #include <android/dlext.h>
 #include <time.h>
+#include <android/looper.h>
+#include <sys/eventfd.h>
 #include "utils.h"
 #include "ctxbridges/bridge_tbl.h"
 #include "ctxbridges/osm_bridge.h"
@@ -2407,6 +2409,342 @@ static void droidbridgeSleepNs(int64_t ns) {
     }
 }
 
+/*
+ * ===== Display-synced pacing (DroidBridgeVsyncPacer) =====
+ *
+ * The software pacers below exist because on TextureView (and, as the logs show,
+ * on SurfaceView too) eglSwapInterval(1) is accepted but the swap never blocks.
+ * Sleeping "one target period after the previous frame" keeps the average right,
+ * but that free-running timer is not locked to the panel: it drifts against the
+ * real refresh, so every few seconds two frames land in one refresh and the next
+ * refresh repeats one. That reads as stutter at a steady "60 fps".
+ *
+ * Instead, a small looper thread listens to Android's Choreographer, which
+ * reports the timestamp of every display refresh. The pacers then release each
+ * frame at a fixed phase of the refresh cycle, stepping a whole number of
+ * refreshes per frame. No drift is possible: the grid comes from the display.
+ *
+ * Default phase 50% (mid-refresh). TextureView's renderer takes the newest
+ * queued frame a few ms after each refresh, at a moment that wobbles, so the
+ * release must stay clear of that window: in simulation 33% raced it badly,
+ * 40-60% was clean. On SurfaceView (latch waits for the GPU) earlier is a little
+ * better; 50% is the setting that held up for both.
+ *
+ * Falls back to the old timer whenever the clock has no fresh reading.
+ *   DROIDBRIDGE_VSYNC_ALIGNED_PACING=0            -> always use the old timer
+ *   DROIDBRIDGE_VSYNC_PACE_PHASE_PERCENT=0..90    -> release phase (default 50)
+ * With the Performance Logger on, one DroidBridgeVsyncPacer line per 10 s reports
+ * how many frames stayed on cadence and how many cost an extra refresh.
+ */
+typedef struct AChoreographer AChoreographer;
+typedef void (*db_choreo_frame_cb64)(int64_t frameTimeNanos, void* data);
+typedef void (*db_choreo_frame_cb)(long frameTimeNanos, void* data);
+
+static AChoreographer* (*g_vsyncGetInstance)(void) = NULL;
+static void (*g_vsyncPostFrameCallback64)(AChoreographer*, db_choreo_frame_cb64, void*) = NULL;
+static void (*g_vsyncPostFrameCallback)(AChoreographer*, db_choreo_frame_cb, void*) = NULL;
+
+static int g_vsyncClockState = 0;        /* 0 not started, 1 running, -1 unavailable */
+static int g_vsyncWakeFd = -1;
+static int64_t g_vsyncLastNs = 0;        /* last refresh timestamp (CLOCK_MONOTONIC) */
+static int64_t g_vsyncPeriodNs = 0;      /* smoothed refresh period */
+static int64_t g_vsyncLastUseNs = 0;     /* last time a pacer asked for a slot */
+static int g_vsyncCallbackPending = 0;   /* clock thread only */
+static AChoreographer* g_vsyncChoreographer = NULL; /* clock thread only */
+
+#define DB_VSYNC_WAKE_IDENT 1
+#define DB_VSYNC_IDLE_STOP_NS 2000000000LL     /* stop listening 2 s after last use */
+#define DB_VSYNC_STALE_NS 250000000LL          /* readings older than this are not used */
+#define DB_VSYNC_MIN_PERIOD_NS 4000000LL       /* 250 Hz */
+#define DB_VSYNC_MAX_PERIOD_NS 50000000LL      /* 20 Hz */
+
+static void droidbridgeVsyncPost(void);
+
+static int g_vsyncMismatchStreak = 0;   /* clock thread only */
+
+static void droidbridgeVsyncRecord(int64_t frameTimeNs) {
+    g_vsyncCallbackPending = 0;
+    const int64_t last = __atomic_load_n(&g_vsyncLastNs, __ATOMIC_ACQUIRE);
+    if (last > 0 && frameTimeNs > last) {
+        const int64_t delta = frameTimeNs - last;
+        const bool deltaInRange = delta >= DB_VSYNC_MIN_PERIOD_NS && delta <= DB_VSYNC_MAX_PERIOD_NS;
+        int64_t period = __atomic_load_n(&g_vsyncPeriodNs, __ATOMIC_RELAXED);
+        if (period >= DB_VSYNC_MIN_PERIOD_NS && period <= DB_VSYNC_MAX_PERIOD_NS) {
+            /* A callback can miss a refresh now and then; divide by how many elapsed. */
+            const int64_t elapsed = (delta + period / 2) / period;
+            bool matched = false;
+            if (elapsed >= 1 && elapsed <= 4) {
+                const int64_t sample = delta / elapsed;
+                if (sample * 4 > period * 3 && sample * 4 < period * 5) {
+                    period = (period * 15 + sample) / 16;
+                    matched = elapsed == 1;
+                }
+            }
+            /* Readings that keep disagreeing mean the panel changed rate (120 <-> 60 Hz):
+             * every one then looks like a "skip" (or arrives early). Real skips are
+             * occasional, so six in a row is a rate change - adopt the new period. */
+            if (matched) {
+                g_vsyncMismatchStreak = 0;
+            } else if (++g_vsyncMismatchStreak >= 6 && deltaInRange) {
+                period = delta;
+                g_vsyncMismatchStreak = 0;
+            }
+        } else if (deltaInRange) {
+            period = delta;
+        }
+        __atomic_store_n(&g_vsyncPeriodNs, period, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_vsyncLastNs, frameTimeNs, __ATOMIC_RELEASE);
+
+    const int64_t lastUse = __atomic_load_n(&g_vsyncLastUseNs, __ATOMIC_ACQUIRE);
+    if (frameTimeNs - lastUse < DB_VSYNC_IDLE_STOP_NS) {
+        droidbridgeVsyncPost(); /* keep listening while a pacer is active */
+    }
+}
+
+static void droidbridgeVsyncOnFrame64(int64_t frameTimeNanos, void* data) {
+    (void) data;
+    droidbridgeVsyncRecord(frameTimeNanos);
+}
+
+static void droidbridgeVsyncOnFrame(long frameTimeNanos, void* data) {
+    (void) data;
+    droidbridgeVsyncRecord((int64_t) frameTimeNanos);
+}
+
+/* Clock thread only. */
+static void droidbridgeVsyncPost(void) {
+    if (g_vsyncCallbackPending || g_vsyncChoreographer == NULL) return;
+    if (g_vsyncPostFrameCallback64 != NULL) {
+        g_vsyncPostFrameCallback64(g_vsyncChoreographer, droidbridgeVsyncOnFrame64, NULL);
+    } else {
+        g_vsyncPostFrameCallback(g_vsyncChoreographer, droidbridgeVsyncOnFrame, NULL);
+    }
+    g_vsyncCallbackPending = 1;
+}
+
+static void* droidbridgeVsyncClockThread(void* arg) {
+    (void) arg;
+    /* The wake fd is registered without a callback and read back through the
+     * ident pollOnce returns, which a looper only accepts when prepared with
+     * ALOOPER_PREPARE_ALLOW_NON_CALLBACKS (with 0, ALooper_addFd refuses it). */
+    ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    const char* failure = NULL;
+    if (looper == NULL) {
+        failure = "ALooper_prepare failed";
+    } else if ((g_vsyncChoreographer = g_vsyncGetInstance()) == NULL) {
+        failure = "AChoreographer_getInstance returned NULL";
+    } else if (ALooper_addFd(looper, g_vsyncWakeFd, DB_VSYNC_WAKE_IDENT,
+                             ALOOPER_EVENT_INPUT, NULL, NULL) != 1) {
+        failure = "ALooper_addFd refused the wake fd";
+    }
+    if (failure != NULL) {
+        __atomic_store_n(&g_vsyncClockState, -1, __ATOMIC_RELEASE);
+        printf("DroidBridgeVsyncPacer: clock thread setup failed (%s); timer pacing stays in use\n", failure);
+        fflush(stdout);
+        return NULL;
+    }
+    printf("DroidBridgeVsyncPacer: Choreographer clock thread running\n");
+    fflush(stdout);
+    droidbridgeVsyncPost();
+    for (;;) {
+        const int ident = ALooper_pollOnce(-1, NULL, NULL, NULL);
+        if (ident == DB_VSYNC_WAKE_IDENT) {
+            uint64_t ignored = 0;
+            while (read(g_vsyncWakeFd, &ignored, sizeof(ignored)) > 0) {}
+            droidbridgeVsyncPost();
+        }
+    }
+    return NULL;
+}
+
+/* Starts the clock on first use; wakes it if it went idle. Any thread. */
+static void droidbridgeVsyncEnsureRunning(int64_t nowNs) {
+    __atomic_store_n(&g_vsyncLastUseNs, nowNs, __ATOMIC_RELEASE);
+    int state = __atomic_load_n(&g_vsyncClockState, __ATOMIC_ACQUIRE);
+    if (state < 0) return;
+    if (state == 0) {
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&g_vsyncClockState, &expected, 1, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return; /* another thread is starting it */
+        }
+        void* android = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (android != NULL) {
+            *(void**) &g_vsyncGetInstance = dlsym(android, "AChoreographer_getInstance");
+            *(void**) &g_vsyncPostFrameCallback64 = dlsym(android, "AChoreographer_postFrameCallback64");
+            *(void**) &g_vsyncPostFrameCallback = dlsym(android, "AChoreographer_postFrameCallback");
+        }
+        g_vsyncWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        pthread_t thread;
+        pthread_attr_t attr;
+        if (g_vsyncGetInstance == NULL
+                || (g_vsyncPostFrameCallback64 == NULL && g_vsyncPostFrameCallback == NULL)
+                || g_vsyncWakeFd < 0
+                || pthread_attr_init(&attr) != 0) {
+            __atomic_store_n(&g_vsyncClockState, -1, __ATOMIC_RELEASE);
+            printf("DroidBridgeVsyncPacer: Choreographer API unavailable; timer pacing stays in use\n");
+            fflush(stdout);
+            return;
+        }
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&thread, &attr, droidbridgeVsyncClockThread, NULL) != 0) {
+            __atomic_store_n(&g_vsyncClockState, -1, __ATOMIC_RELEASE);
+            printf("DroidBridgeVsyncPacer: clock thread could not start; timer pacing stays in use\n");
+            fflush(stdout);
+        }
+        pthread_attr_destroy(&attr);
+        return;
+    }
+    /* Running. If readings stopped because nobody paced for a while, wake it. */
+    const int64_t last = __atomic_load_n(&g_vsyncLastNs, __ATOMIC_ACQUIRE);
+    const int64_t period = __atomic_load_n(&g_vsyncPeriodNs, __ATOMIC_ACQUIRE);
+    if (g_vsyncWakeFd >= 0 && (last <= 0 || nowNs - last > (period > 0 ? period * 3 : 50000000LL))) {
+        const uint64_t one = 1;
+        (void) !write(g_vsyncWakeFd, &one, sizeof(one));
+    }
+}
+
+/* Ceil to the grid anchor + phase + n * period. Pure. */
+static int64_t droidbridgeVsyncSnapUp(int64_t t, int64_t gridOrigin, int64_t periodNs) {
+    const int64_t delta = t - gridOrigin;
+    const int64_t n = delta >= 0 ? (delta + periodNs - 1) / periodNs : -((-delta) / periodNs);
+    return gridOrigin + n * periodNs;
+}
+
+static int64_t droidbridgeVsyncSnapDown(int64_t t, int64_t gridOrigin, int64_t periodNs) {
+    const int64_t delta = t - gridOrigin;
+    const int64_t n = delta >= 0 ? delta / periodNs : -((-delta + periodNs - 1) / periodNs);
+    return gridOrigin + n * periodNs;
+}
+
+/*
+ * Pure scheduling step, kept free of clocks and globals so it can be simulated.
+ * Returns the time to release this frame (== nowNs when it is already late) and
+ * updates *lastSlotNs. *advancedRefreshes gets how many refreshes this frame
+ * moved the cadence (== step when on time), or 0 for the first frame.
+ */
+static int64_t droidbridgeVsyncPlanRelease(int64_t nowNs, int64_t anchorNs, int64_t periodNs,
+                                           int step, int64_t phaseNs, int64_t* lastSlotNs,
+                                           int* advancedRefreshes) {
+    const int64_t gridOrigin = anchorNs + phaseNs;
+    const int64_t previous = *lastSlotNs;
+    *advancedRefreshes = 0;
+
+    if (previous <= 0 || nowNs - previous > periodNs * (step + 4)) {
+        /* First frame, or back from a long stall: join the grid fresh. */
+        const int64_t slot = droidbridgeVsyncSnapUp(nowNs, gridOrigin, periodNs);
+        *lastSlotNs = slot;
+        return slot;
+    }
+
+    /* Re-snap so a refined period estimate never walks the cadence off-grid. */
+    const int64_t target = droidbridgeVsyncSnapUp(previous + (int64_t) step * periodNs - periodNs / 4,
+                                                  gridOrigin, periodNs);
+    int64_t slot;
+    int64_t release;
+    if (nowNs <= target) {
+        slot = target;
+        release = target;
+    } else {
+        /* Late: go now (waiting would only add a refresh of delay), and keep
+         * the next frame on the grid. */
+        slot = droidbridgeVsyncSnapDown(nowNs, gridOrigin, periodNs);
+        release = nowNs;
+    }
+    *advancedRefreshes = (int) ((slot - previous + periodNs / 2) / periodNs);
+    *lastSlotNs = slot;
+    return release;
+}
+
+/* Cadence stats (render thread). */
+static int64_t g_vsyncStatsWindowStartNs = 0;
+static uint32_t g_vsyncStatsOnCadence = 0;
+static uint32_t g_vsyncStatsLate1 = 0;
+static uint32_t g_vsyncStatsLate2 = 0;
+static uint32_t g_vsyncStatsTimerFallback = 0;
+static int g_vsyncLoggedActive = 0;
+
+static void droidbridgeVsyncStatsTick(int64_t nowNs, int step, int64_t periodNs, int phasePercent) {
+    if (g_vsyncStatsWindowStartNs == 0) {
+        g_vsyncStatsWindowStartNs = nowNs;
+        return;
+    }
+    if (nowNs - g_vsyncStatsWindowStartNs < 10000000000LL) return;
+    if (env_enabled(getenv("DROIDBRIDGE_PERF_LOG"))) {
+        const uint32_t total = g_vsyncStatsOnCadence + g_vsyncStatsLate1 + g_vsyncStatsLate2;
+        printf("DroidBridgeVsyncPacer: secs=%.1f refreshHz=%.2f step=%d phase=%d%% frames=%u onCadence=%u"
+               " extraRefresh1=%u extraRefresh2plus=%u timerFallback=%u\n",
+               (double) (nowNs - g_vsyncStatsWindowStartNs) / 1000000000.0,
+               periodNs > 0 ? 1000000000.0 / (double) periodNs : 0.0,
+               step, phasePercent, total, g_vsyncStatsOnCadence,
+               g_vsyncStatsLate1, g_vsyncStatsLate2, g_vsyncStatsTimerFallback);
+        fflush(stdout);
+    }
+    g_vsyncStatsWindowStartNs = nowNs;
+    g_vsyncStatsOnCadence = g_vsyncStatsLate1 = g_vsyncStatsLate2 = 0;
+    g_vsyncStatsTimerFallback = 0;
+}
+
+/*
+ * Called by a pacer right before it would sleep. Returns the absolute release
+ * time (sleep until it; may equal nowNs), or -1 when the display clock cannot
+ * be used for this frame - then the caller keeps its own timer.
+ * *lastSlotNs is the caller's cadence state (0 = start fresh).
+ */
+EXTERNAL_API int64_t droidbridgeVsyncPaceRelease(int64_t nowNs, int targetFps, int64_t* lastSlotNs) {
+    static int aligned = -1;
+    static int phasePercent = 50;
+    if (aligned < 0) {
+        const char* value = getenv("DROIDBRIDGE_VSYNC_ALIGNED_PACING");
+        aligned = (value != NULL && value[0] == '0') ? 0 : 1;
+        const char* phase = getenv("DROIDBRIDGE_VSYNC_PACE_PHASE_PERCENT");
+        if (phase != NULL && phase[0] != '\0') {
+            char* end = NULL;
+            long parsed = strtol(phase, &end, 10);
+            if (end != phase && parsed >= 0 && parsed <= 90) phasePercent = (int) parsed;
+        }
+        printf("DroidBridgeVsyncPacer: display-synced pacing %s phase=%d%%\n",
+               aligned ? "enabled" : "disabled by DROIDBRIDGE_VSYNC_ALIGNED_PACING=0", phasePercent);
+        fflush(stdout);
+    }
+    if (!aligned || nowNs <= 0 || targetFps <= 0) return -1;
+
+    droidbridgeVsyncEnsureRunning(nowNs);
+    const int64_t anchor = __atomic_load_n(&g_vsyncLastNs, __ATOMIC_ACQUIRE);
+    const int64_t period = __atomic_load_n(&g_vsyncPeriodNs, __ATOMIC_ACQUIRE);
+    if (anchor <= 0 || period < DB_VSYNC_MIN_PERIOD_NS || period > DB_VSYNC_MAX_PERIOD_NS
+            || nowNs - anchor > DB_VSYNC_STALE_NS) {
+        g_vsyncStatsTimerFallback++;
+        *lastSlotNs = 0;
+        droidbridgeVsyncStatsTick(nowNs, 1, period, phasePercent);
+        return -1;
+    }
+
+    /* Whole refreshes per frame: 60 fps on 60 Hz -> 1, on 120 Hz -> 2, a 30 cap -> 2. */
+    const int64_t targetPeriod = 1000000000LL / (int64_t) targetFps;
+    int step = (int) ((targetPeriod + period / 2) / period);
+    if (step < 1) step = 1;
+
+    int advanced = 0;
+    const int64_t release = droidbridgeVsyncPlanRelease(nowNs, anchor, period, step,
+                                                        period * phasePercent / 100,
+                                                        lastSlotNs, &advanced);
+    if (advanced > 0) {
+        if (advanced <= step) g_vsyncStatsOnCadence++;
+        else if (advanced == step + 1) g_vsyncStatsLate1++;
+        else g_vsyncStatsLate2++;
+    }
+    if (!g_vsyncLoggedActive) {
+        g_vsyncLoggedActive = 1;
+        printf("DroidBridgeVsyncPacer: locked to display refreshHz=%.2f step=%d targetFps=%d\n",
+               1000000000.0 / (double) period, step, targetFps);
+        fflush(stdout);
+    }
+    droidbridgeVsyncStatsTick(nowNs, step, period, phasePercent);
+    return release;
+}
+
 static void droidbridgeFramePaceIfNeeded(const char* reason, bool vulkanFrame) {
     /* Age the Java frame cap once per presented frame; Sync renews it every
      * frame while Max Framerate is below Unlimited. */
@@ -2474,14 +2812,25 @@ static void droidbridgeFramePaceIfNeeded(const char* reason, bool vulkanFrame) {
         return;
     }
 
-    int64_t next = g_framePaceLastNs + intervalNs;
-    int64_t sleepNs = next - now;
-    if (sleepNs > 0) {
+    /* Prefer releasing the frame on the display's own refresh grid; the timer
+     * below is the fallback when no fresh Choreographer reading exists. */
+    static int64_t framePaceVsyncSlotNs = 0;
+    int64_t sleepNs;
+    const int64_t vsyncRelease = droidbridgeVsyncPaceRelease(now, targetFps, &framePaceVsyncSlotNs);
+    if (vsyncRelease >= 0) {
+        sleepNs = vsyncRelease - now;
         droidbridgeSleepNs(sleepNs);
-        g_framePaceLastNs = next;
+        g_framePaceLastNs = vsyncRelease > now ? vsyncRelease : now;
     } else {
-        // If rendering stalled, resync instead of trying to catch up and burst frames.
-        g_framePaceLastNs = now;
+        int64_t next = g_framePaceLastNs + intervalNs;
+        sleepNs = next - now;
+        if (sleepNs > 0) {
+            droidbridgeSleepNs(sleepNs);
+            g_framePaceLastNs = next;
+        } else {
+            // If rendering stalled, resync instead of trying to catch up and burst frames.
+            g_framePaceLastNs = now;
+        }
     }
 
     g_framePaceCounter++;
@@ -2656,7 +3005,9 @@ void calculateFPS(void) {
  * One line every DROIDBRIDGE_PERF_LOG_SECONDS (default 10, clamp 2..120). Frame
  * times are the interval between consecutive presents measured on the render
  * thread, so they include game logic, rendering, the swap and any pacing sleep.
- * Enabled only when DROIDBRIDGE_PERF_LOG is truthy (Launcher Settings toggle); when off the per-frame cost is one cached int compare. Only one short printf per window, so
+ * Enabled when DROIDBRIDGE_PERF_LOG is truthy (Launcher Settings toggle) and can be
+ * switched live from the in-game controls menu; when off the per-frame cost is one
+ * atomic load and one cached int compare. Only one short printf per window, so
  * it does not reintroduce the per-second flush spikes noted in the frame pacer.
  */
 #define DROIDBRIDGE_PERF_MAX_SAMPLES 8192
@@ -2699,6 +3050,33 @@ static void droidbridgePerfResetWindow(int64_t nowNs) {
     g_perfStalls = 0;
 }
 
+/*
+ * In-game toggle (GameActivity > In-game controls > Performance logger). The UI
+ * thread only posts a request; the render thread applies it at its next present,
+ * so every counter above stays owned by the render thread. -1 = no request.
+ */
+static int g_perfLiveRequest = -1;
+
+/* Returns 1 when the state changed. */
+static int droidbridgePerfApplyLiveRequest(int64_t presentEntryNs) {
+    const int request = __atomic_exchange_n(&g_perfLiveRequest, -1, __ATOMIC_ACQ_REL);
+    if (request < 0 || request == g_perfState) return 0;
+    g_perfState = request;
+    if (request) {
+        /* Start a fresh window at this present: frames from before the toggle
+         * are not mixed in, and the time logging was off is not one long frame. */
+        droidbridgePerfResetWindow(presentEntryNs);
+        g_perfLastPresentNs = presentEntryNs;
+    } else {
+        /* A partial window is dropped; the next "on" starts clean. */
+        g_perfWindowStartNs = 0;
+        g_perfLastPresentNs = 0;
+    }
+    printf("DroidBridgePerf: logging turned %s in game\n", request ? "on" : "off");
+    fflush(stdout);
+    return 1;
+}
+
 static void droidbridgePerfRecordFrame(int64_t presentEntryNs, int64_t swapDurationNs) {
     if (g_perfState < 0) {
         const char* value = getenv("DROIDBRIDGE_PERF_LOG");
@@ -2712,6 +3090,11 @@ static void droidbridgePerfRecordFrame(int64_t presentEntryNs, int64_t swapDurat
                 g_perfWindowNs = (int64_t) parsed * 1000000000LL;
             }
         }
+    }
+    if (__atomic_load_n(&g_perfLiveRequest, __ATOMIC_ACQUIRE) >= 0
+            && droidbridgePerfApplyLiveRequest(presentEntryNs)
+            && g_perfState == 1) {
+        return; /* This present opened the new window; measure from the next one. */
     }
     if (g_perfState == 0 || presentEntryNs <= 0) return;
 
@@ -2788,6 +3171,34 @@ static void droidbridgePerfRecordFrame(int64_t presentEntryNs, int64_t swapDurat
         fflush(stdout);
     }
     droidbridgePerfResetWindow(presentEntryNs);
+}
+
+/*
+ * Presents that never reach droidbridgeSwapBuffers() - the SDL3 OpenJDK direct
+ * swap used by Minecraft 26+ on wrapped renderers such as MobileGlues - report
+ * here, so the Performance Logger covers them too. Same library, same thread
+ * as the other callers (the game's render thread).
+ */
+EXTERNAL_API void droidbridgePerfRecordPresent(int64_t presentEntryNs, int64_t swapDurationNs) {
+    droidbridgePerfRecordFrame(presentEntryNs, swapDurationNs);
+}
+
+/* In-game controls toggle. Safe from any thread: see droidbridgePerfApplyLiveRequest. */
+EXTERNAL_API JNIEXPORT void JNICALL
+Java_ca_dnamobile_dbridgelauncher_GameActivity_nativeSetPerformanceLoggerEnabled(ABI_COMPAT JNIEnv* env, ABI_COMPAT jclass clazz, jboolean enabled) {
+    const int request = enabled ? 1 : 0;
+    setenv("DROIDBRIDGE_PERF_LOG", request ? "1" : "0", 1);
+    __atomic_store_n(&g_perfLiveRequest, request, __ATOMIC_RELEASE);
+}
+
+EXTERNAL_API JNIEXPORT void JNICALL
+Java_ca_dnamobile_javalauncher_GameActivity_nativeSetPerformanceLoggerEnabled(ABI_COMPAT JNIEnv* env, ABI_COMPAT jclass clazz, jboolean enabled) {
+    Java_ca_dnamobile_dbridgelauncher_GameActivity_nativeSetPerformanceLoggerEnabled(env, clazz, enabled);
+}
+
+EXTERNAL_API JNIEXPORT void JNICALL
+Java_ca_dnamobile_droidbridgelauncher_GameActivity_nativeSetPerformanceLoggerEnabled(ABI_COMPAT JNIEnv* env, ABI_COMPAT jclass clazz, jboolean enabled) {
+    Java_ca_dnamobile_dbridgelauncher_GameActivity_nativeSetPerformanceLoggerEnabled(env, clazz, enabled);
 }
 
 void setNativeWindowSwapInterval(struct ANativeWindow* nativeWindow, int swapInterval);

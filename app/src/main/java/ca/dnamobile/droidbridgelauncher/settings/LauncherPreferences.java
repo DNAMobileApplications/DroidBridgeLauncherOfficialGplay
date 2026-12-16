@@ -61,6 +61,8 @@ public final class LauncherPreferences {
     private static final String KEY_DUAL_SCREEN_SUPPORT_ENABLED = "dual_screen_support_enabled";
     private static final String KEY_DUAL_SCREEN_LAST_EXTERNAL_REQUEST = "dual_screen_last_external_request";
     private static final String KEY_DUAL_SCREEN_LAST_SWAP_REQUEST = "dual_screen_last_swap_request";
+    /** When this package last wrote the dual-screen state (ms), to compare with the shared file. */
+    private static final String KEY_DUAL_SCREEN_STATE_UPDATED_AT = "dual_screen_state_updated_at";
     private static final String KEY_DUAL_SCREEN_HUD_LAYOUT = "dual_screen_hud_layout";
     private static final String KEY_DUAL_SCREEN_ASPECT_RATIO = "dual_screen_aspect_ratio";
     private static final String KEY_DUAL_SCREEN_FPS_ENABLED = "dual_screen_fps_enabled";
@@ -80,6 +82,7 @@ public final class LauncherPreferences {
     private static final String SHARED_DUAL_SCREEN_ENABLED = "enabled";
     private static final String SHARED_DUAL_SCREEN_EXTERNAL_REQUEST = "externalRequested";
     private static final String SHARED_DUAL_SCREEN_SWAPPED = "swapped";
+    private static final String SHARED_DUAL_SCREEN_UPDATED_AT = "updatedAt";
     private static final Object DUAL_SCREEN_STATE_LOCK = new Object();
     private static final String KEY_ANDROID_BACK_OPENS_IN_GAME_MENU = "android_back_opens_in_game_menu";
     private static final String KEY_ANDROID_BACK_BUTTON_ACTION = "android_back_button_action";
@@ -115,6 +118,7 @@ public final class LauncherPreferences {
     private static final String KEY_USE_BMCLAPI = "use_bmclapi_download_source";
     private static final String KEY_ENABLE_SUSTAINED_PERFORMANCE = "enable_sustained_performance";
     private static final String KEY_ENABLE_PERFORMANCE_LOGGER = "enable_performance_logger";
+    private static final String KEY_MOBILEGLUES_PERSISTENT_BUFFERS = "mobileglues_persistent_buffers";
     private static final String KEY_FORCE_HIGH_REFRESH_RATE = "force_high_refresh_rate";
     private static final String KEY_SEASONAL_ANIMATIONS_ENABLED = "seasonal_animations_enabled";
     private static final String KEY_SEASONAL_ANIMATIONS_OPACITY_PERCENT = "seasonal_animations_opacity_percent";
@@ -263,6 +267,22 @@ public final class LauncherPreferences {
 
     public static void setPerformanceLoggerEnabled(@NonNull Context context, boolean enabled) {
         saveBoolean(context, KEY_ENABLE_PERFORMANCE_LOGGER, enabled);
+    }
+
+    /**
+     * Lets Minecraft 26+ see GL_ARB_buffer_storage through MobileGlues on the
+     * SDL3 path, so RenderPearl keeps its immutable persistently-mapped buffers
+     * instead of DroidBridge's Snapshot 4 mutable-buffer fallback (which re-maps
+     * per frame, and stalls or copies on Mali). MobileGlues forwards
+     * glBufferStorage to the driver's real glBufferStorageEXT where the GPU has it.
+     * Off by default: the fallback is the long-tested path.
+     */
+    public static boolean isMobileGluesPersistentBuffersEnabled(@NonNull Context context) {
+        return prefs(context).getBoolean(KEY_MOBILEGLUES_PERSISTENT_BUFFERS, false);
+    }
+
+    public static void setMobileGluesPersistentBuffersEnabled(@NonNull Context context, boolean enabled) {
+        saveBoolean(context, KEY_MOBILEGLUES_PERSISTENT_BUFFERS, enabled);
     }
 
     /**
@@ -1015,6 +1035,15 @@ public final class LauncherPreferences {
         synchronized (DUAL_SCREEN_STATE_LOCK) {
             SharedPreferences local = prefs(context);
             DualScreenSharedState shared = readSharedDualScreenState(context);
+            if (shared != null
+                    && local.getLong(KEY_DUAL_SCREEN_STATE_UPDATED_AT, 0L) > shared.updatedAt) {
+                // This package changed the setting after the shared file was last written.
+                // That happens when the shared file can't be updated, for example when the
+                // Minecraft folder is on an SD card the File API can't write to. Without
+                // this, the stale shared value overwrote the user's choice on every read,
+                // so turning dual-screen support off didn't stick.
+                return;
+            }
             if (shared != null) {
                 boolean differs = !local.contains(KEY_DUAL_SCREEN_SUPPORT_ENABLED)
                         || !local.contains(KEY_DUAL_SCREEN_LAST_EXTERNAL_REQUEST)
@@ -1027,6 +1056,7 @@ public final class LauncherPreferences {
                             .putBoolean(KEY_DUAL_SCREEN_SUPPORT_ENABLED, shared.enabled)
                             .putBoolean(KEY_DUAL_SCREEN_LAST_EXTERNAL_REQUEST, shared.externalRequested)
                             .putBoolean(KEY_DUAL_SCREEN_LAST_SWAP_REQUEST, shared.swapped)
+                            .putLong(KEY_DUAL_SCREEN_STATE_UPDATED_AT, shared.updatedAt)
                             .commit();
                     if (!saved) {
                         local.edit()
@@ -1074,10 +1104,17 @@ public final class LauncherPreferences {
             properties.load(input);
             String enabled = properties.getProperty(SHARED_DUAL_SCREEN_ENABLED);
             if (enabled == null) return null;
+            long updatedAt = 0L;
+            try {
+                updatedAt = Long.parseLong(properties.getProperty(SHARED_DUAL_SCREEN_UPDATED_AT, "0").trim());
+            } catch (NumberFormatException ignored) {
+                // Files from older builds have no timestamp: treat them as oldest.
+            }
             return new DualScreenSharedState(
                     Boolean.parseBoolean(enabled),
                     Boolean.parseBoolean(properties.getProperty(SHARED_DUAL_SCREEN_EXTERNAL_REQUEST, "false")),
-                    Boolean.parseBoolean(properties.getProperty(SHARED_DUAL_SCREEN_SWAPPED, "false"))
+                    Boolean.parseBoolean(properties.getProperty(SHARED_DUAL_SCREEN_SWAPPED, "false")),
+                    updatedAt
             );
         } catch (Throwable ignored) {
             return null;
@@ -1090,6 +1127,11 @@ public final class LauncherPreferences {
             boolean externalRequested,
             boolean swapped
     ) {
+        // Stamp this package's copy first: if the shared file below can't be written,
+        // the newer local value still wins in synchronizeDualScreenState().
+        long updatedAt = System.currentTimeMillis();
+        prefs(context).edit().putLong(KEY_DUAL_SCREEN_STATE_UPDATED_AT, updatedAt).commit();
+
         File minecraftHome = PathManager.getMinecraftHome(context);
         if (!minecraftHome.exists() && !minecraftHome.mkdirs()) return;
 
@@ -1099,6 +1141,7 @@ public final class LauncherPreferences {
         properties.setProperty(SHARED_DUAL_SCREEN_ENABLED, Boolean.toString(enabled));
         properties.setProperty(SHARED_DUAL_SCREEN_EXTERNAL_REQUEST, Boolean.toString(externalRequested));
         properties.setProperty(SHARED_DUAL_SCREEN_SWAPPED, Boolean.toString(swapped));
+        properties.setProperty(SHARED_DUAL_SCREEN_UPDATED_AT, Long.toString(updatedAt));
 
         try (FileOutputStream output = new FileOutputStream(temporary, false)) {
             properties.store(output, "DroidBridge dual-screen state shared by package variants");
@@ -1133,11 +1176,14 @@ public final class LauncherPreferences {
         final boolean enabled;
         final boolean externalRequested;
         final boolean swapped;
+        /** When the shared file was written (ms); 0 for files from older builds. */
+        final long updatedAt;
 
-        DualScreenSharedState(boolean enabled, boolean externalRequested, boolean swapped) {
+        DualScreenSharedState(boolean enabled, boolean externalRequested, boolean swapped, long updatedAt) {
             this.enabled = enabled;
             this.externalRequested = externalRequested;
             this.swapped = swapped;
+            this.updatedAt = updatedAt;
         }
     }
 

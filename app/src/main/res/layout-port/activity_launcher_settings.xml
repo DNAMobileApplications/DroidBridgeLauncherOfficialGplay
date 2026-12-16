@@ -376,6 +376,21 @@
                             android:text="@string/settings_performance_logger_summary"
                             android:textAppearance="@style/TextAppearance.Material3.BodySmall" />
 
+                        <com.google.android.material.switchmaterial.SwitchMaterial
+                            android:id="@+id/switchMobileGluesPersistentBuffers"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="@string/settings_mobileglues_persistent_buffers_title" />
+
+                        <TextView
+                            android:id="@+id/textMobileGluesPersistentBuffersSummary"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/settings_mobileglues_persistent_buffers_summary"
+                            android:textAppearance="@style/TextAppearance.Material3.BodySmall" />
+
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"

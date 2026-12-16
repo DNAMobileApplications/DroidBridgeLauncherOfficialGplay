@@ -586,7 +586,8 @@ public class GameActivity extends AppCompatActivity {
         String droidBridgeHudCompatVersion = compatibilityVersionId.trim();
         boolean droidBridgeModernHudColdStart =
                 "26.2".equalsIgnoreCase(droidBridgeHudCompatVersion)
-                        || "26.3".equalsIgnoreCase(droidBridgeHudCompatVersion);
+                        || "26.3".equalsIgnoreCase(droidBridgeHudCompatVersion)
+                        || "26.4".equalsIgnoreCase(droidBridgeHudCompatVersion);
         System.setProperty("droidbridge.dualscreen.android.modern_cold_start",
                 droidBridgeModernHudColdStart ? "true" : "false");
         DroidBridgeSDL3Bootstrap.configure(this, compatibilityVersionId);
@@ -4204,6 +4205,7 @@ public class GameActivity extends AppCompatActivity {
         setEarlyEnv("DROIDBRIDGE_SDL3_OPENGL_LIBRARY", "");
         setEarlyEnv("DROIDBRIDGE_SDL3_OPENGL_KIND", "");
         setEarlyEnv("DROIDBRIDGE_SDL3_DISABLE_PERSISTENT_MAPPING", "");
+        setEarlyEnv("DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS", "");
         setEarlyEnv("DROIDBRIDGE_SDL3_NEOFORGE_EARLY_CONTEXT_HANDOFF", "");
         DroidBridgeSDL3Bootstrap.clearOpenGlCompatibility();
 
@@ -4587,8 +4589,22 @@ public class GameActivity extends AppCompatActivity {
         // Keep LTW's native persistent-buffer implementation enabled. The 26.3
         // LTW fix is SDL3 context preservation, matching the working MJ-style
         // lifecycle rather than hiding GL_ARB_buffer_storage.
+        // MobileGlues joins them only when the user opted in (Settings >
+        // MobileGlues Persistent Buffers). DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS
+        // is what the native filters check, so a late bootstrap that rewrites the
+        // generic flag cannot quietly re-hide buffer storage.
+        boolean mobileGluesPersistentBuffers = "mobileglues".equals(rendererKind)
+                && LauncherPreferences.isMobileGluesPersistentBuffersEnabled(this);
+        setEarlyEnv("DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS",
+                mobileGluesPersistentBuffers ? "1" : "");
         setEarlyEnv("DROIDBRIDGE_SDL3_DISABLE_PERSISTENT_MAPPING",
-                ("ltw".equals(rendererKind) || "mobilegl".equals(rendererKind)) ? "0" : "1");
+                ("ltw".equals(rendererKind)
+                        || "mobilegl".equals(rendererKind)
+                        || mobileGluesPersistentBuffers) ? "0" : "1");
+        if (mobileGluesPersistentBuffers) {
+            Logging.i("GameActivity", "MobileGlues persistent buffers enabled: "
+                    + "GL_ARB_buffer_storage stays visible to Minecraft");
+        }
 
         // Keep the v11/v12 MobileGlues aliases for old source trees and logs.
         if ("mobileglues".equals(rendererKind)) {
@@ -4857,6 +4873,7 @@ public class GameActivity extends AppCompatActivity {
     private static native void nativeSetVsyncTargetFps(int targetFps);
     private static native void nativeApplyMinecraftVsync(boolean enabled);
     private static native void nativeSetVulkanPresentationPaused(boolean paused);
+    private static native void nativeSetPerformanceLoggerEnabled(boolean enabled);
 
     public static void setVulkanPresentationPausedFromLifecycle(
             boolean paused,
@@ -5600,6 +5617,7 @@ public class GameActivity extends AppCompatActivity {
         setEarlyEnv("DROIDBRIDGE_SDL3_OPENGL_LIBRARY", "");
         setEarlyEnv("DROIDBRIDGE_SDL3_OPENGL_KIND", "");
         setEarlyEnv("DROIDBRIDGE_SDL3_DISABLE_PERSISTENT_MAPPING", "");
+        setEarlyEnv("DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS", "");
         setEarlyEnv("DROIDBRIDGE_SDL3_NEOFORGE_EARLY_CONTEXT_HANDOFF", "");
         DroidBridgeSDL3Bootstrap.clearOpenGlCompatibility();
     }
@@ -7305,6 +7323,54 @@ public class GameActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
+        // Performance Logger, switchable mid-game: turn it on right before a test
+        // and off afterwards without relaunching. Also saved to Launcher Settings.
+        TextView perfLoggerLabel = new TextView(this);
+        perfLoggerLabel.setText("Performance logger");
+        perfLoggerLabel.setTextColor(COLOR_TEXT_PRIMARY);
+        perfLoggerLabel.setTextSize(15f);
+        perfLoggerLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        perfLoggerLabel.setPadding(0, dpToPx(2), 0, dpToPx(2));
+        root.addView(perfLoggerLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        TextView perfLoggerHint = new TextView(this);
+        perfLoggerHint.setText("Write FPS and frame-time summaries (1% lows, stutters) to the game log every 10 seconds. Takes effect immediately.");
+        perfLoggerHint.setTextColor(COLOR_TEXT_SECONDARY);
+        perfLoggerHint.setTextSize(12f);
+        root.addView(perfLoggerHint, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        RadioGroup perfLoggerChoices = new RadioGroup(this);
+        perfLoggerChoices.setOrientation(RadioGroup.HORIZONTAL);
+        perfLoggerChoices.setPadding(0, dpToPx(2), 0, dpToPx(10));
+        RadioButton perfLoggerOn = new RadioButton(this);
+        perfLoggerOn.setId(View.generateViewId());
+        perfLoggerOn.setText("On");
+        perfLoggerOn.setTextColor(COLOR_TEXT_PRIMARY);
+        RadioButton perfLoggerOff = new RadioButton(this);
+        perfLoggerOff.setId(View.generateViewId());
+        perfLoggerOff.setText("Off");
+        perfLoggerOff.setTextColor(COLOR_TEXT_PRIMARY);
+        perfLoggerChoices.addView(perfLoggerOn);
+        perfLoggerChoices.addView(perfLoggerOff);
+        perfLoggerChoices.check(LauncherPreferences.isPerformanceLoggerEnabled(this)
+                ? perfLoggerOn.getId() : perfLoggerOff.getId());
+        perfLoggerChoices.setOnCheckedChangeListener((group, checkedId) -> {
+            boolean enabled = checkedId == perfLoggerOn.getId();
+            if (LauncherPreferences.isPerformanceLoggerEnabled(this) == enabled) return;
+            LauncherPreferences.setPerformanceLoggerEnabled(this, enabled);
+            setPerformanceLoggerLive(enabled);
+        });
+        root.addView(perfLoggerChoices, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
         root.addView(buildInGameDialogAction(
                 "Controller / gamepad overlay",
                 "Edit controller mappings, cursor behavior, FPS, game log window, and floating button placement.",
@@ -7707,6 +7773,29 @@ public class GameActivity extends AppCompatActivity {
         });
         dialog.show();
         styleDarkDialog(dialog);
+    }
+
+    /**
+     * Switches the native Performance Logger on or off in the running game. The
+     * render thread applies it at its next frame and writes a
+     * "DroidBridgePerf: logging turned on/off in game" line to the log.
+     */
+    private void setPerformanceLoggerLive(boolean enabled) {
+        try {
+            nativeSetPerformanceLoggerEnabled(enabled);
+            Toast.makeText(this,
+                    enabled
+                            ? "Performance logger on: summaries appear in the game log every 10 seconds."
+                            : "Performance logger off.",
+                    Toast.LENGTH_SHORT).show();
+        } catch (UnsatisfiedLinkError error) {
+            Logging.i("GameActivity", "Live performance logger unavailable: " + error.getMessage());
+            Toast.makeText(this,
+                    "Saved. The performance logger will apply on the next launch.",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Throwable throwable) {
+            Logging.i("GameActivity", "Unable to switch performance logger: " + throwable);
+        }
     }
 
     private void openInGameLauncherMenuFromBackShortcut() {
@@ -11042,6 +11131,24 @@ public class GameActivity extends AppCompatActivity {
                 | KeyEvent.META_META_ON);
     }
 
+    /**
+     * 2026-12-10: with Legacy4J/Controllable the controller goes straight to the game through
+     * the GLFW mirror, so the launcher mapper never sees L1/R1 and the lower hotbar waited for
+     * the mod's state file. Give it the same instant L1/R1 preview the mapper path gives.
+     * Visual only: the mirror above already sent the real button to the game.
+     */
+    private void previewMirroredControllerHotbarScroll(@NonNull KeyEvent event) {
+        if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) return;
+        int delta;
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_L1) delta = -1;
+        else if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_R1) delta = 1;
+        else return;
+        // In-world only. Menus release the mouse, and L1/R1 switch menu tabs there.
+        if (!CallbackBridge.isGrabbing()) return;
+        DualScreenController controller = dualScreenController;
+        if (controller != null) controller.onMappedHotbarScroll(delta);
+    }
+
     @Override
     public boolean dispatchKeyEvent(@NonNull KeyEvent event) {
         InputEventDiagnosticLogger.logKeyEvent(
@@ -11145,6 +11252,7 @@ public class GameActivity extends AppCompatActivity {
             if (ControllerModCompat.shouldMirrorAndroidGamepadToGlfw()) {
                 CallbackBridge.setInputReady(true);
                 GamepadInputController.feedGlfwGamepadMirrorKey(event);
+                previewMirroredControllerHotbarScroll(event);
                 if (!MinecraftGLSurface.sdlEnabled) {
                     // Legacy GLFW controller mods own the real controller input here.
                     // DroidBridge only mirrors state into GLFW, then consumes the

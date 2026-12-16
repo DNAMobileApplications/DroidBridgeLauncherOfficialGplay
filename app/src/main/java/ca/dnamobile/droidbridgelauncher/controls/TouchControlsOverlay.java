@@ -239,11 +239,15 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
     @Nullable private EditPanelSwitchController activeEditPanelSwitchController;
     @Nullable private TouchControlData pendingImageControl;
     @Nullable private Runnable pendingImagePickedCallback;
+    /** Whether the pending pick is the pressed image ("image 2"). */
+    private boolean pendingImagePressed;
     private boolean syncingActiveEditGeometryUi;
 
     private interface EditPanelSwitchController {
         boolean hasUnsavedChanges();
         void closeForSwitch();
+        /** Saves the open button exactly as OK does (undo included), then closes. */
+        void saveAndCloseForSwitch();
     }
 
     @Nullable private View passthroughTarget;
@@ -1431,6 +1435,7 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         target.backgroundColor = source.backgroundColor;
         target.toggleActiveColor = source.toggleActiveColor;
         target.imageUri = source.imageUri;
+        target.pressedImageUri = source.pressedImageUri;
         target.imageMode = source.imageMode;
         target.imageScalePercent = source.imageScalePercent;
         target.imageOffsetXPercent = source.imageOffsetXPercent;
@@ -3072,7 +3077,7 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
 
     private void requestEditTargetSwitch(@NonNull TouchControlButtonView target) {
         EditPanelSwitchController controller = activeEditPanelSwitchController;
-        if (controller == null || controller.hasUnsavedChanges()) {
+        if (controller == null) {
             Toast.makeText(
                     getContext(),
                     "Finish or cancel the changed button first.",
@@ -3082,7 +3087,13 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         }
 
         String targetId = target.getData().id;
-        controller.closeForSwitch();
+        if (controller.hasUnsavedChanges()) {
+            // Tapping another button keeps the open button's changes, as OK would:
+            // they are saved and go on the undo stack, so Undo takes them back.
+            controller.saveAndCloseForSwitch();
+        } else {
+            controller.closeForSwitch();
+        }
         reopenEditDialogForControlId(targetId);
     }
 
@@ -4077,6 +4088,7 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         int originalBackgroundColor = data.backgroundColor;
         int originalToggleActiveColor = data.toggleActiveColor;
         String originalImageUri = data.imageUri;
+        String originalPressedImageUri = data.pressedImageUri;
         String originalImageMode = data.imageMode;
         float originalImageScalePercent = data.imageScalePercent;
         float originalImageOffsetXPercent = data.imageOffsetXPercent;
@@ -4577,6 +4589,26 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         imageActions.addView(clearImageButton, new LinearLayout.LayoutParams(imageActionParams));
         layout.addView(imageActions);
 
+        // Image 2: shown instead of the first image while the button is held (or a
+        // toggle is on), so a layout can show released and pressed artwork.
+        TextView pressedImageStatus = valueLabel(context, pressedImageStatusText(data));
+        layout.addView(pressedImageStatus);
+        LinearLayout pressedImageActions = new LinearLayout(context);
+        pressedImageActions.setOrientation(LinearLayout.HORIZONTAL);
+        pressedImageActions.setWeightSum(2f);
+        Button choosePressedImageButton = slotEditActionButton(context, "Choose pressed image", true);
+        Button clearPressedImageButton = slotEditActionButton(context, "Clear pressed image", false);
+        pressedImageActions.addView(choosePressedImageButton, new LinearLayout.LayoutParams(imageActionParams));
+        pressedImageActions.addView(clearPressedImageButton, new LinearLayout.LayoutParams(imageActionParams));
+        layout.addView(pressedImageActions);
+
+        // DroidBridge's own button art: sets image 1 and its pressed image 2 at once.
+        Button builtInArtButton = slotEditActionButton(context, "Built-in button art", true);
+        LinearLayout.LayoutParams builtInArtParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38f));
+        builtInArtParams.setMargins(dp(2f), dp(2f), dp(2f), dp(2f));
+        layout.addView(builtInArtButton, builtInArtParams);
+
         Spinner imageModeSpinner = new Spinner(context);
         String[] imageModeLabels = new String[]{
                 "Background — keep text and stroke",
@@ -4960,6 +4992,36 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
             imageStatus.setText("No image selected");
             applyPreview.run();
         });
+        builtInArtButton.setOnClickListener(v -> {
+            if (panelHistory.restoring) return;
+            showBuiltInButtonArtPicker(context, chosen -> {
+                panelHistory.beginDiscreteChange();
+                data.imageUri = BUILT_IN_ART_URI_PREFIX + chosen + ".png";
+                data.pressedImageUri = builtInArtHasPressed(context, chosen)
+                        ? BUILT_IN_ART_URI_PREFIX + chosen + "_pressed.png"
+                        : null;
+                data.imageMode = TouchControlData.IMAGE_MODE_REPLACE;
+                imageModeSpinner.setSelection(1);
+                imageStatus.setText(hasControlImage(data) ? "Image selected" : "No image selected");
+                pressedImageStatus.setText(pressedImageStatusText(data));
+                applyPreview.run();
+            });
+        });
+        choosePressedImageButton.setOnClickListener(v -> {
+            if (panelHistory.restoring) return;
+            panelHistory.beginDiscreteChange();
+            requestControlImage(data, true, () -> {
+                pressedImageStatus.setText(pressedImageStatusText(data));
+                applyPreview.run();
+            });
+        });
+        clearPressedImageButton.setOnClickListener(v -> {
+            if (!hasPressedControlImage(data) || panelHistory.restoring) return;
+            panelHistory.beginDiscreteChange();
+            data.pressedImageUri = null;
+            pressedImageStatus.setText(pressedImageStatusText(data));
+            applyPreview.run();
+        });
 
         imageModeSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
@@ -5282,6 +5344,7 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
                 updateColorPickerButton(strokeColorButton, selectedStrokeColor[0], "Border / joystick");
                 updateColorPickerButton(toggleActiveColorButton, selectedToggleActiveColor[0], "Toggle ON colour");
                 imageStatus.setText(hasControlImage(data) ? "Image selected" : "No image selected");
+                pressedImageStatus.setText(pressedImageStatusText(data));
                 imageModeSpinner.setSelection(TouchControlData.IMAGE_MODE_REPLACE.equals(
                         TouchControlData.normalizeImageMode(data.imageMode)) ? 1 : 0);
                 setSliderProgress(imageScaleSlider, Math.round(TouchControlData.clampImageScalePercent(data.imageScalePercent)));
@@ -5366,6 +5429,11 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
                 panelHistory.finishTextEdit();
                 accepted[0] = true;
                 dialog.dismiss();
+            }
+
+            @Override
+            public void saveAndCloseForSwitch() {
+                okButton.performClick();
             }
         };
         activeEditPanelSwitchController = switchController;
@@ -5616,6 +5684,7 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
                 data.backgroundColor = originalBackgroundColor;
                 data.toggleActiveColor = originalToggleActiveColor;
                 data.imageUri = originalImageUri;
+                data.pressedImageUri = originalPressedImageUri;
                 data.imageMode = originalImageMode;
                 data.imageScalePercent = originalImageScalePercent;
                 data.imageOffsetXPercent = originalImageOffsetXPercent;
@@ -7030,6 +7099,147 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         button.setBackground(background);
     }
 
+    /** DroidBridge's own button art, bundled in the app: name.png and name_pressed.png. */
+    private static final String BUILT_IN_ART_DIR = "touch_controls/bedrock_style";
+    private static final String BUILT_IN_ART_URI_PREFIX = "file:///android_asset/" + BUILT_IN_ART_DIR + "/";
+
+    private void showBuiltInButtonArtPicker(
+            @NonNull Context context,
+            @NonNull java.util.function.Consumer<String> onChosen
+    ) {
+        ArrayList<String> names = new ArrayList<>();
+        try {
+            String[] files = context.getAssets().list(BUILT_IN_ART_DIR);
+            if (files != null) {
+                for (String file : files) {
+                    if (file.endsWith(".png") && !file.endsWith("_pressed.png")) {
+                        names.add(file.substring(0, file.length() - ".png".length()));
+                    }
+                }
+            }
+        } catch (Throwable throwable) {
+            Logging.e(TAG, "Unable to list built-in touch button art", throwable);
+        }
+        if (names.isEmpty()) {
+            Toast.makeText(context, "No built-in button art found.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        java.util.Collections.sort(names, (a, b) ->
+                builtInArtLabel(a).compareToIgnoreCase(builtInArtLabel(b)));
+        // Each row shows the art itself beside its name. The name only says what
+        // the art pictures: the button keeps whatever action/key it is set to.
+        android.graphics.Bitmap[] icons = new android.graphics.Bitmap[names.size()];
+        for (int i = 0; i < names.size(); i++) {
+            try (java.io.InputStream input = context.getAssets().open(
+                    BUILT_IN_ART_DIR + "/" + names.get(i) + ".png")) {
+                icons[i] = android.graphics.BitmapFactory.decodeStream(input);
+            } catch (Throwable throwable) {
+                icons[i] = null;
+            }
+        }
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<String>(
+                context, android.R.layout.simple_list_item_1, names) {
+            @NonNull
+            @Override
+            public View getView(int position, @Nullable View convertView, @NonNull ViewGroup parent) {
+                LinearLayout row = convertView instanceof LinearLayout
+                        ? (LinearLayout) convertView
+                        : null;
+                android.widget.ImageView icon;
+                TextView label;
+                if (row == null) {
+                    row = new LinearLayout(context);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(16f), dp(6f), dp(16f), dp(6f));
+                    icon = new android.widget.ImageView(context);
+                    icon.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                    row.addView(icon, new LinearLayout.LayoutParams(dp(44f), dp(44f)));
+                    label = new TextView(context);
+                    label.setTextColor(LauncherDialogStyle.COLOR_TEXT_PRIMARY);
+                    label.setTextSize(15f);
+                    LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    labelParams.setMargins(dp(14f), 0, 0, 0);
+                    row.addView(label, labelParams);
+                } else {
+                    icon = (android.widget.ImageView) row.getChildAt(0);
+                    label = (TextView) row.getChildAt(1);
+                }
+                android.graphics.Bitmap bitmap = icons[position];
+                if (bitmap != null) {
+                    // Pixel art: scale without smoothing so the edges stay crisp.
+                    android.graphics.drawable.BitmapDrawable drawable =
+                            new android.graphics.drawable.BitmapDrawable(context.getResources(), bitmap);
+                    drawable.setFilterBitmap(false);
+                    icon.setImageDrawable(drawable);
+                } else {
+                    icon.setImageDrawable(null);
+                }
+                label.setText(builtInArtLabel(names.get(position)));
+                return row;
+            }
+        };
+        LauncherDialogStyle.builder(context)
+                .setTitle("Built-in button art")
+                .setAdapter(adapter, (dialog, which) -> onChosen.accept(names.get(which)))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static boolean builtInArtHasPressed(@NonNull Context context, @NonNull String name) {
+        try (java.io.InputStream ignored = context.getAssets().open(
+                BUILT_IN_ART_DIR + "/" + name + "_pressed.png")) {
+            return true;
+        } catch (Throwable missing) {
+            return false;
+        }
+    }
+
+    @NonNull
+    private static String builtInArtLabel(@NonNull String name) {
+        switch (name) {
+            case "up": return "Arrow up (forward)";
+            case "down": return "Arrow down (back)";
+            case "left": return "Arrow left";
+            case "right": return "Arrow right";
+            case "sneak": return "Sneak";
+            case "jump": return "Jump";
+            case "pause": return "Pause";
+            case "chat": return "Chat";
+            case "inventory": return "Inventory";
+            case "f3": return "F3 debug screen";
+            case "f1": return "F1 hide HUD";
+            case "perspective": return "Perspective (F5)";
+            case "attack": return "Attack";
+            case "use": return "Use / place";
+            case "sprint": return "Sprint";
+            case "swap_hands": return "Swap hands";
+            case "drop": return "Drop item";
+            case "keyboard": return "Keyboard";
+            case "player_list": return "Player list";
+            case "screenshot": return "Screenshot";
+            case "scroll_up": return "Scroll up";
+            case "scroll_down": return "Scroll down";
+            case "joystick": return "Joystick";
+            default:
+                String spaced = name.replace('_', ' ');
+                return spaced.isEmpty() ? name
+                        : Character.toUpperCase(spaced.charAt(0)) + spaced.substring(1);
+        }
+    }
+
+    private static boolean hasPressedControlImage(@NonNull TouchControlData data) {
+        return data.pressedImageUri != null && !data.pressedImageUri.trim().isEmpty();
+    }
+
+    @NonNull
+    private static String pressedImageStatusText(@NonNull TouchControlData data) {
+        return hasPressedControlImage(data)
+                ? "Pressed image (image 2) selected: shown while the button is held"
+                : "No pressed image (image 2): the first image stays while held";
+    }
+
     private static boolean hasControlImage(@NonNull TouchControlData data) {
         return data.imageUri != null && !data.imageUri.trim().isEmpty();
     }
@@ -7928,6 +8138,14 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
             @NonNull TouchControlData control,
             @NonNull Runnable onPicked
     ) {
+        requestControlImage(control, false, onPicked);
+    }
+
+    private void requestControlImage(
+            @NonNull TouchControlData control,
+            boolean pressedImage,
+            @NonNull Runnable onPicked
+    ) {
         Activity activity = findActivity(getContext());
         if (activity == null) {
             Toast.makeText(getContext(), "Image picker is unavailable on this display.", Toast.LENGTH_SHORT).show();
@@ -7941,6 +8159,7 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
         intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         pendingImageControl = control;
         pendingImagePickedCallback = onPicked;
+        pendingImagePressed = pressedImage;
         pendingImagePickerOwner = new WeakReference<>(this);
         try {
             activity.startActivityForResult(intent, REQUEST_TOUCH_CONTROL_IMAGE);
@@ -7971,8 +8190,10 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
     private void finishControlImagePick(int resultCode, @Nullable Intent resultData) {
         TouchControlData target = pendingImageControl;
         Runnable callback = pendingImagePickedCallback;
+        boolean pressedImage = pendingImagePressed;
         pendingImageControl = null;
         pendingImagePickedCallback = null;
+        pendingImagePressed = false;
         if (resultCode != Activity.RESULT_OK || resultData == null || target == null) return;
         Uri uri = resultData.getData();
         if (uri == null) return;
@@ -7988,7 +8209,11 @@ public final class TouchControlsOverlay extends FrameLayout implements TouchCont
             Logging.i(TAG, "Image provider did not expose a persistable URI permission: " + throwable);
         }
 
-        target.imageUri = uri.toString();
+        if (pressedImage) {
+            target.pressedImageUri = uri.toString();
+        } else {
+            target.imageUri = uri.toString();
+        }
         if (callback != null) callback.run();
     }
 

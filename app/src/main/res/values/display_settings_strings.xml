@@ -11,6 +11,10 @@
     <string name="settings_performance_logger_summary">Write an FPS and frame-time summary (1% lows, stutters, VSync state) to latestlog every 10 seconds. For troubleshooting; leave off for normal play. Applies next launch.</string>
     <string name="settings_performance_logger_enabled_toast">Performance logger enabled. It will apply on the next game launch.</string>
     <string name="settings_performance_logger_disabled_toast">Performance logger disabled.</string>
+    <string name="settings_mobileglues_persistent_buffers_title">MobileGlues Persistent Buffers (Experimental)</string>
+    <string name="settings_mobileglues_persistent_buffers_summary">Let Minecraft 26+ keep its buffers mapped instead of re-mapping them every frame. Can reduce frame dips, especially on Mali GPUs. Turn off if you see flickering, missing chunks or crashes. Applies next launch.</string>
+    <string name="settings_mobileglues_persistent_buffers_enabled_toast">MobileGlues persistent buffers enabled. It will apply on the next game launch.</string>
+    <string name="settings_mobileglues_persistent_buffers_disabled_toast">MobileGlues persistent buffers disabled.</string>
 
     <string name="settings_renderer_resolution_scale_title">Resolution Scale</string>
     <string name="settings_renderer_resolution_scale_summary">Lower values improve performance; higher values improve image quality. Applies next launch.</string>

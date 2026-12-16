@@ -335,8 +335,7 @@ public class MainActivity extends ControllerNavigationActivity {
             if (tryConsumePendingShortcutLaunch()) {
                 return;
             }
-            maybeShowNotificationPermissionLaunchPrompt();
-            LauncherUpdateDialogs.checkOnStartup(this);
+            showSupportThenStartupPrompts();
             return;
         }
 
@@ -360,12 +359,23 @@ public class MainActivity extends ControllerNavigationActivity {
                 if (tryConsumePendingShortcutLaunch()) {
                     return;
                 }
-                maybeShowNotificationPermissionLaunchPrompt();
-                LauncherUpdateDialogs.checkOnStartup(this);
+                showSupportThenStartupPrompts();
             });
         });
 
         dialog.show();
+    }
+
+    /**
+     * The thank-you / support dialog, once per app start, then the notification
+     * prompt and update check, so the startup dialogs come one at a time.
+     */
+    private void showSupportThenStartupPrompts() {
+        ca.dnamobile.droidbridgelauncher.support.SupportLaunchDialog.showOnLaunch(this, () -> {
+            if (isFinishing() || isDestroyed()) return;
+            maybeShowNotificationPermissionLaunchPrompt();
+            LauncherUpdateDialogs.checkOnStartup(this);
+        });
     }
 
     private void captureShortcutLaunchIntent(@Nullable Intent intent) {

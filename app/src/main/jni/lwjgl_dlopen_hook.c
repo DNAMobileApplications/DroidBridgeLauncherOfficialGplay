@@ -102,6 +102,7 @@ typedef void (*db_gl_color_mask_fn)(unsigned char red, unsigned char green, unsi
 #define DB_GL_MAP_WRITE_BIT 0x0002u
 #define DB_GL_MAP_INVALIDATE_RANGE_BIT 0x0004u
 #define DB_GL_MAP_INVALIDATE_BUFFER_BIT 0x0008u
+#define DB_GL_MAP_PERSISTENT_BIT 0x0040u
 #define DB_GL_READ_ONLY 0x88B8u
 #define DB_GL_WRITE_ONLY 0x88B9u
 #define DB_GL_READ_WRITE 0x88BAu
@@ -394,7 +395,25 @@ static void* droidbridge_resolve_simplefpe_gl_symbol(const char* name) {
     return dlsym(handle, name);
 }
 
+/*
+ * Settings > MobileGlues Persistent Buffers. GameActivity publishes this only for
+ * a MobileGlues SDL3 launch the user opted in. While it is on, MobileGlues keeps
+ * GL_ARB_buffer_storage and maps buffers natively; see the shadow-map path for
+ * why a CPU copy can never stand in for a persistent mapping.
+ */
+static bool droidbridge_mobileglues_persistent_buffers_enabled(void) {
+    if (!droidbridge_truthy_env("DROIDBRIDGE_MOBILEGLUES_PERSISTENT_BUFFERS")) return false;
+    const char* kind = getenv("DROIDBRIDGE_SDL3_OPENGL_KIND");
+    if (kind != NULL && strcmp(kind, "mobileglues") == 0) return true;
+    const char* library = getenv("DROIDBRIDGE_SDL3_OPENGL_LIBRARY");
+    return library != NULL && strstr(library, "mobileglues") != NULL;
+}
+
 static bool droidbridge_snapshot4_safe_buffers_enabled(void) {
+    /* The user opted MobileGlues into buffer storage; checked first so a stale
+     * generic flag cannot hide it again. */
+    if (droidbridge_mobileglues_persistent_buffers_enabled()) return false;
+
     /*
      * Do not depend only on the Java-side marker. The v3 logs proved that
      * LWJGL can resolve the wrapped GL library before that marker is visible
@@ -1493,10 +1512,29 @@ static void* droidbridge_shadow_map_range(DB_GLenum target, intptr_t offset,
     /* Krypton normally supports glMapBufferRange, so preserve its native fast
      * path and fall back only when it actually returns NULL. Restoring the SDL
      * wrapped context first also avoids a false NULL after focus/surface churn. */
-    if (droidbridge_is_krypton_wrapped_renderer() && g_real_glMapBufferRange != NULL) {
+    /* MobileGlues joins that native-first path when the user opted into
+     * persistent buffers: MobileGlues 2.x maps for real, and the copy below
+     * would put a calloc, a memset and a glBufferSubData on every map. */
+    const bool mobileglues_native_first = droidbridge_mobileglues_persistent_buffers_enabled();
+    if ((droidbridge_is_krypton_wrapped_renderer() || mobileglues_native_first)
+            && g_real_glMapBufferRange != NULL) {
         droidbridge_ensure_wrapped_context("glMapBufferRange");
         void* mapped = g_real_glMapBufferRange(target, offset, length, access);
         if (mapped != NULL) return mapped;
+    }
+
+    /* A CPU copy reaches the GPU only on glUnmapBuffer, and a persistent mapping
+     * is never unmapped - the game would write into memory the GPU never sees.
+     * The copy's slot is also keyed by target, so the next map on that target
+     * would free the pointer the game is still writing through. Fail the map
+     * instead: Minecraft reports it, rather than rendering garbage or crashing
+     * somewhere unrelated later. */
+    if (mobileglues_native_first && (access & DB_GL_MAP_PERSISTENT_BIT) != 0u) {
+        fprintf(stderr,
+                "DroidBridgeSDL3GL: MobileGlues persistent glMapBufferRange returned NULL "
+                "target=0x%x length=%ld access=0x%x; not substituting a CPU copy\n",
+                target, (long)length, access);
+        return NULL;
     }
 
     db_shadow_map* map = droidbridge_alloc_shadow_map(target);
@@ -1591,7 +1629,9 @@ static jlong droidbridge_jni_nglMapBuffer(JNIEnv* env, jclass clazz,
         return (jlong)(intptr_t)(g_real_glMapBuffer != NULL
                 ? g_real_glMapBuffer((DB_GLenum)target, (DB_GLenum)access) : NULL);
     }
-    if (droidbridge_is_krypton_wrapped_renderer() && g_real_glMapBuffer != NULL) {
+    if ((droidbridge_is_krypton_wrapped_renderer()
+                || droidbridge_mobileglues_persistent_buffers_enabled())
+            && g_real_glMapBuffer != NULL) {
         droidbridge_ensure_wrapped_context("glMapBuffer");
         void* mapped = g_real_glMapBuffer((DB_GLenum)target, (DB_GLenum)access);
         if (mapped != NULL) return (jlong)(intptr_t)mapped;
