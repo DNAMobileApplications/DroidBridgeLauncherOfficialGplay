@@ -3037,6 +3037,65 @@ static int droidbridgePerfCompareU32(const void* a, const void* b) {
     return (x > y) - (x < y);
 }
 
+/*
+ * Google Play's memory vital is anonymous RSS + swap of the game process. Read the
+ * same two numbers from /proc/self/status so the Performance Logger shows what
+ * Play measures, next to Play's app limit for this device's RAM tier.
+ */
+static long droidbridgeReadStatusKb(const char* text, const char* key) {
+    const char* line = strstr(text, key);
+    if (line == NULL) return -1;
+    line += strlen(key);
+    while (*line == ' ' || *line == '\t') line++;
+    return strtol(line, NULL, 10);
+}
+
+static int droidbridgePlayAppLimitMb(long memTotalMb) {
+    if (memTotalMb < 3200) return 0;
+    if (memTotalMb < 4800) return 2048;
+    if (memTotalMb < 9216) return 2304;
+    if (memTotalMb < 14336) return 3328;
+    if (memTotalMb < 18432) return 4352;
+    return 0;
+}
+
+static void droidbridgePerfLogMemory(void) {
+    static long peakMb = 0;
+    static long memTotalMb = -1;
+    char buffer[4096];
+
+    if (memTotalMb < 0) {
+        memTotalMb = 0;
+        FILE* meminfo = fopen("/proc/meminfo", "r");
+        if (meminfo != NULL) {
+            size_t n = fread(buffer, 1, sizeof(buffer) - 1, meminfo);
+            fclose(meminfo);
+            buffer[n] = '\0';
+            long kb = droidbridgeReadStatusKb(buffer, "MemTotal:");
+            if (kb > 0) memTotalMb = kb / 1024;
+        }
+    }
+
+    FILE* status = fopen("/proc/self/status", "r");
+    if (status == NULL) return;
+    size_t n = fread(buffer, 1, sizeof(buffer) - 1, status);
+    fclose(status);
+    buffer[n] = '\0';
+
+    const long rssAnonKb = droidbridgeReadStatusKb(buffer, "RssAnon:");
+    long swapKb = droidbridgeReadStatusKb(buffer, "VmSwap:");
+    if (rssAnonKb < 0) return;
+    if (swapKb < 0) swapKb = 0;
+
+    const long totalMb = (rssAnonKb + swapKb) / 1024;
+    if (totalMb > peakMb) peakMb = totalMb;
+    const int limitMb = droidbridgePlayAppLimitMb(memTotalMb);
+    printf("DroidBridgeMemory: anonRssPlusSwapMb=%ld (rssAnon=%ld swap=%ld) peakMb=%ld"
+           " deviceRamMb=%ld playLimitMb=%d %s\n",
+           totalMb, rssAnonKb / 1024, swapKb / 1024, peakMb, memTotalMb, limitMb,
+           limitMb <= 0 ? "no-limit-for-this-tier" : (totalMb > limitMb ? "OVER" : "ok"));
+}
+
 static void droidbridgePerfResetWindow(int64_t nowNs) {
     g_perfWindowStartNs = nowNs;
     g_perfSampleCount = 0;
@@ -3168,6 +3227,7 @@ static void droidbridgePerfRecordFrame(int64_t presentEntryNs, int64_t swapDurat
                g_glSwapIntervalEnabled,
                __atomic_load_n(&g_glAdaptivePacingArmed, __ATOMIC_ACQUIRE),
                droidbridgeFramePacingTargetFps());
+        droidbridgePerfLogMemory();
         fflush(stdout);
     }
     droidbridgePerfResetWindow(presentEntryNs);

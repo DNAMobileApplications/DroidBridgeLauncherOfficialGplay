@@ -22,14 +22,31 @@ import androidx.annotation.NonNull;
  *
  * The first-run default is based on the RAM Android currently reports as available,
  * then saved so it does not change on every launch. In locked mode, the slider
- * can use Android's currently available RAM. Unlocking raises the slider ceiling
- * to the device-reported installed/physical RAM.
+ * can use Android's currently available RAM, capped to the Google Play memory
+ * budget for the device's RAM tier (see getPlayHeapCapMb). Unlocking raises the
+ * slider ceiling to the device-reported installed/physical RAM.
  */
 public final class MemoryAllocationUtils {
     public static final int RAM_STEP_MB = 256;
     public static final int RAM_DEFAULT_TARGET_MB = 2048;
     public static final int RAM_SAFETY_RESERVE_MB = 48;
     private static final int ABSOLUTE_MIN_MEMORY_MB = 512;
+
+    /*
+     * Google Play Android vitals measure the whole game process (anonymous RSS +
+     * swap): the Java heap plus everything native (JVM metaspace/JIT/threads,
+     * LWJGL, the GL wrapper, GPU driver buffers). DroidBridge is listed on Play as
+     * an app, so these are Play's foreground "bad behavior" limits for apps, by the
+     * device's total memory (Play checks roughly the 90th percentile of sessions):
+     *   3200-4800 MB  -> 2.00 GB      9216-14336 MB  -> 3.25 GB
+     *   4800-6800 MB  -> 2.25 GB      14336-18432 MB -> 4.25 GB
+     *   6800-9216 MB  -> 2.25 GB      below 3200 / above 18432 -> no limit
+     * The locked heap ceiling is that limit minus a reserve for native memory, so a
+     * normal session stays under it. Unlocked RAM is the player's explicit choice
+     * and is not capped. The Performance Logger prints the real number
+     * ("DroidBridgeMemory:") so this reserve can be tuned from device logs.
+     */
+    private static final int PLAY_NATIVE_RESERVE_MB = 1024;
 
     private MemoryAllocationUtils() {
     }
@@ -63,8 +80,33 @@ public final class MemoryAllocationUtils {
         int availableMb = getAvailableMemoryMb(context);
         int totalMb = getTotalMemoryMb(context);
         int max = Math.min(availableMb, totalMb);
+        int playCapMb = getPlayHeapCapMb(totalMb);
+        if (playCapMb > 0) max = Math.min(max, playCapMb);
         max = roundDownToStep(max, RAM_STEP_MB);
         return Math.max(ABSOLUTE_MIN_MEMORY_MB, max);
+    }
+
+    /** Google Play foreground memory limit for apps in this RAM tier, or 0 when the tier has none. */
+    public static int getPlayFootprintBudgetMb(int totalMemoryMb) {
+        if (totalMemoryMb < 3200) return 0;
+        if (totalMemoryMb < 4800) return 2048;
+        if (totalMemoryMb < 6800) return 2304;
+        if (totalMemoryMb < 9216) return 2304;
+        if (totalMemoryMb < 14336) return 3328;
+        if (totalMemoryMb < 18432) return 4352;
+        return 0;
+    }
+
+    /**
+     * Largest locked-mode Java heap that keeps the whole game process inside the
+     * Play budget for this RAM tier, or 0 when the tier has no budget.
+     * 4 GB -> 1024 MB, 6 GB -> 1280 MB, 8 GB -> 1280 MB, 12 GB -> 2304 MB, 16 GB -> 3328 MB.
+     */
+    public static int getPlayHeapCapMb(int totalMemoryMb) {
+        int budgetMb = getPlayFootprintBudgetMb(totalMemoryMb);
+        if (budgetMb <= 0) return 0;
+        int capMb = roundDownToStep(budgetMb - PLAY_NATIVE_RESERVE_MB, RAM_STEP_MB);
+        return Math.max(ABSOLUTE_MIN_MEMORY_MB, capMb);
     }
 
     public static int getUnlockedMaxAllocatableMemoryMb(@NonNull Context context) {

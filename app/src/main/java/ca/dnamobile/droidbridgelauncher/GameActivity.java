@@ -5794,9 +5794,25 @@ public class GameActivity extends AppCompatActivity {
     }
 
     private void configureInputBridgeForVersion(@NonNull String id) {
-        boolean useStackQueue = shouldUseInputStackQueue(id);
+        // The launch id is often the instance's name ("1.8.9 (Forge)" after switching that
+        // instance to 1.13.2). Decide by the instance's real Minecraft version: 1.13+ runs
+        // GLFW input on the game thread, and delivering callbacks straight from the Android
+        // input thread there races the renderer (GuiWorldSelection NPE on Singleplayer).
+        String lowerId = id.toLowerCase(Locale.ROOT).trim();
+        String minecraftVersion = compatibilityVersionId != null && !compatibilityVersionId.trim().isEmpty()
+                ? compatibilityVersionId.trim()
+                : id;
+        boolean useStackQueue;
+        if (isBetterThanAdventureVersionId(lowerId) || isLegacyMinecraftVersionId(lowerId)) {
+            useStackQueue = false;
+        } else {
+            useStackQueue = shouldUseInputStackQueue(minecraftVersion);
+        }
         CallbackBridge.setUseInputStackQueue(useStackQueue);
-        Logging.i("GameActivity", "Input stack queue for " + id + " = " + useStackQueue);
+        Logging.i("GameActivity", "Input stack queue for " + id
+                + " (minecraft=" + minecraftVersion + ") = " + useStackQueue);
+        LauncherLogManager.append("Input: " + (useStackQueue ? "game-thread queue" : "direct")
+                + " for Minecraft " + minecraftVersion);
     }
     private static boolean shouldUseInputStackQueue(@NonNull String versionId) {
         String lower = versionId.toLowerCase(Locale.ROOT).trim();
